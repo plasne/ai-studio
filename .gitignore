@@ -1,0 +1,14 @@
+.env
+.env.*
+!.env.example
+node_modules/
+.DS_Store
+*.log
+*.pid
+relay-config.json
+relay.local.json
+.local/
+workspaces/
+*.token
+bin/
+obj/

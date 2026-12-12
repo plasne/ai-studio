@@ -1,0 +1,10 @@
+**
+!Studio/
+!Studio/**
+!public/
+!public/**
+!schema.sql
+!relay/
+!relay/config.example.json
+Studio/**/bin/
+Studio/**/obj/

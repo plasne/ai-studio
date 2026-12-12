@@ -1,0 +1,409 @@
+CREATE TABLE IF NOT EXISTS companies (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  name text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS agents (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  company_id uuid NOT NULL REFERENCES companies,
+  name text NOT NULL,
+  role text NOT NULL,
+  responsibilities text NOT NULL DEFAULT '',
+  parent_id uuid REFERENCES agents,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS runners (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  company_id uuid NOT NULL REFERENCES companies,
+  name text NOT NULL,
+  token_hash text NOT NULL UNIQUE,
+  profiles jsonb NOT NULL DEFAULT '[]',
+  repositories jsonb NOT NULL DEFAULT '[]',
+  last_seen timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS work (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  company_id uuid NOT NULL REFERENCES companies,
+  agent_id uuid REFERENCES agents,
+  parent_id uuid REFERENCES work,
+  kind text NOT NULL CHECK (kind IN ('feature','issue','task','experiment')),
+  title text NOT NULL,
+  description text NOT NULL DEFAULT '',
+  repository text,
+  status text NOT NULL DEFAULT 'todo' CHECK (status IN ('todo','queued','running','review','done','blocked','canceled')),
+  review_note text,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS runs (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  work_id uuid NOT NULL REFERENCES work,
+  runner_id uuid NOT NULL REFERENCES runners,
+  profile_id text NOT NULL,
+  status text NOT NULL DEFAULT 'queued' CHECK (status IN ('queued','running','succeeded','failed','canceled','interrupted')),
+  lease_token uuid,
+  lease_until timestamptz,
+  cancel_requested boolean NOT NULL DEFAULT false,
+  logs text NOT NULL DEFAULT '',
+  checkpoint jsonb,
+  result text,
+  error text,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+ALTER TABLE work ADD COLUMN IF NOT EXISTS tracker text;
+ALTER TABLE work ADD COLUMN IF NOT EXISTS tracker_id text;
+ALTER TABLE work ADD COLUMN IF NOT EXISTS tracker_url text;
+ALTER TABLE work ADD COLUMN IF NOT EXISTS tracker_state text;
+CREATE UNIQUE INDEX IF NOT EXISTS work_tracker_item ON work(company_id,tracker,tracker_id);
+CREATE UNIQUE INDEX IF NOT EXISTS one_active_run_per_work ON runs(work_id) WHERE status IN ('queued','running');
+CREATE INDEX IF NOT EXISTS runner_queue ON runs(runner_id, created_at) WHERE status = 'queued';
+CREATE INDEX IF NOT EXISTS run_lease ON runs(lease_until) WHERE status = 'running';
+CREATE INDEX IF NOT EXISTS run_history ON runs(work_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS messages (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  company_id uuid NOT NULL REFERENCES companies,
+  from_type text NOT NULL CHECK (from_type IN ('agent','human')),
+  from_id text NOT NULL,
+  to_type text NOT NULL CHECK (to_type IN ('agent','human')),
+  to_id text NOT NULL,
+  body text NOT NULL,
+  delivered_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS message_recipient ON messages(company_id, to_type, to_id, created_at);
+
+CREATE TABLE IF NOT EXISTS reviews (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  work_id uuid NOT NULL REFERENCES work,
+  decision text NOT NULL CHECK (decision IN ('approve','changes')),
+  note text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS schedules (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  work_id uuid NOT NULL REFERENCES work,
+  runner_id uuid NOT NULL REFERENCES runners,
+  profile_id text NOT NULL,
+  interval_minutes integer NOT NULL CHECK (interval_minutes BETWEEN 1 AND 43200),
+  next_at timestamptz NOT NULL,
+  enabled boolean NOT NULL DEFAULT true,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS schedules_due ON schedules(next_at) WHERE enabled;
+
+ALTER TABLE runners ADD COLUMN IF NOT EXISTS revoked_at timestamptz;
+
+ALTER TABLE runners ADD COLUMN IF NOT EXISTS built_in boolean NOT NULL DEFAULT false;
+
+ALTER TABLE runners ADD COLUMN IF NOT EXISTS owner_node uuid;
+DROP INDEX IF EXISTS built_in_runner_per_company;
+CREATE UNIQUE INDEX IF NOT EXISTS built_in_runner_per_node ON runners(company_id, owner_node) WHERE built_in;
+
+CREATE TABLE IF NOT EXISTS sync_identity (
+  singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+  node_id uuid NOT NULL DEFAULT gen_random_uuid(),
+  role text NOT NULL CHECK (role IN ('master','follower')),
+  master_id uuid,
+  master_origin text,
+  epoch integer NOT NULL DEFAULT 1,
+  synced_revision text,
+  last_synced_at timestamptz,
+  handoff jsonb
+);
+CREATE TABLE IF NOT EXISTS sync_outbox (
+  id uuid PRIMARY KEY,
+  path text NOT NULL,
+  body jsonb NOT NULL,
+  record jsonb NOT NULL,
+  status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','applied','rejected')),
+  error text,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS sync_receipts (
+  id uuid PRIMARY KEY,
+  status text NOT NULL CHECK (status IN ('applied','rejected')),
+  error text
+);
+
+
+ALTER TABLE sync_identity ADD COLUMN IF NOT EXISTS cluster_id uuid;
+
+ALTER TABLE agents ADD COLUMN IF NOT EXISTS execution_worker boolean NOT NULL DEFAULT false;
+ALTER TABLE agents ADD COLUMN IF NOT EXISTS execution_work_id uuid;
+CREATE UNIQUE INDEX IF NOT EXISTS one_execution_worker_per_assignment ON agents(parent_id, execution_work_id)
+  WHERE execution_worker AND execution_work_id IS NOT NULL;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS worker_agent_id uuid REFERENCES agents;
+
+CREATE TABLE IF NOT EXISTS context_entries (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  company_id uuid NOT NULL REFERENCES companies,
+  scope_agent_id uuid REFERENCES agents,
+  kind text NOT NULL CHECK (kind IN ('memory','wiki','policy','reference')),
+  title text NOT NULL,
+  body text NOT NULL,
+  source_ref text,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS context_company_scope ON context_entries(company_id, scope_agent_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS context_fulltext ON context_entries USING gin (
+  to_tsvector('simple', title || ' ' || body)
+);
+
+CREATE TABLE IF NOT EXISTS agent_chat_routes (
+  id uuid PRIMARY KEY REFERENCES agents,
+  runner_id uuid NOT NULL REFERENCES runners,
+  profile_id text NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS conversation_turns (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  agent_id uuid NOT NULL REFERENCES agents,
+  runner_id uuid NOT NULL REFERENCES runners,
+  profile_id text NOT NULL,
+  status text NOT NULL DEFAULT 'queued' CHECK (status IN ('queued','running','succeeded','failed','canceled')),
+  lease_token uuid,
+  lease_until timestamptz,
+  message_ids uuid[] NOT NULL DEFAULT '{}',
+  error text,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS conversation_runner ON conversation_turns(runner_id,created_at) WHERE status='queued';
+
+CREATE OR REPLACE FUNCTION studio_notify_work() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE scope_id uuid;
+BEGIN
+  IF TG_TABLE_NAME = 'messages' THEN
+    scope_id := NEW.company_id;
+  ELSE
+    SELECT company_id INTO scope_id FROM runners WHERE id=NEW.runner_id;
+  END IF;
+  IF scope_id IS NOT NULL THEN
+    PERFORM pg_notify('studio_runner_wake_' || md5(current_schema()), scope_id::text);
+  END IF;
+  RETURN NULL;
+END
+$$;
+DROP TRIGGER IF EXISTS studio_runner_wake ON runs;
+DROP TRIGGER IF EXISTS studio_message_wake ON messages;
+DROP TRIGGER IF EXISTS studio_conversation_wake ON conversation_turns;
+CREATE TRIGGER studio_runner_wake AFTER INSERT ON runs FOR EACH ROW EXECUTE FUNCTION studio_notify_work();
+CREATE TRIGGER studio_message_wake AFTER INSERT ON messages FOR EACH ROW EXECUTE FUNCTION studio_notify_work();
+CREATE TRIGGER studio_conversation_wake AFTER INSERT OR UPDATE OF runner_id,profile_id,status ON conversation_turns
+  FOR EACH ROW WHEN (NEW.status='queued') EXECUTE FUNCTION studio_notify_work();
+
+CREATE TABLE IF NOT EXISTS departments (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  company_id uuid NOT NULL REFERENCES companies,
+  parent_id uuid REFERENCES departments,
+  name text NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS department_name_in_scope ON departments(company_id,parent_id,lower(name)) NULLS NOT DISTINCT;
+
+CREATE TABLE IF NOT EXISTS teams (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  company_id uuid NOT NULL REFERENCES companies,
+  department_id uuid NOT NULL REFERENCES departments,
+  name text NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS team_name_in_scope ON teams(department_id,lower(name));
+
+CREATE TABLE IF NOT EXISTS roles (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  company_id uuid NOT NULL REFERENCES companies,
+  department_id uuid REFERENCES departments,
+  name text NOT NULL,
+  description text NOT NULL DEFAULT ''
+);
+CREATE UNIQUE INDEX IF NOT EXISTS role_name_in_scope ON roles(company_id,department_id,lower(name)) NULLS NOT DISTINCT;
+
+ALTER TABLE agents ADD COLUMN IF NOT EXISTS team_id uuid REFERENCES teams;
+ALTER TABLE agents ADD COLUMN IF NOT EXISTS role_id uuid REFERENCES roles;
+ALTER TABLE agents ADD COLUMN IF NOT EXISTS team_ids uuid[];
+ALTER TABLE agents ADD COLUMN IF NOT EXISTS role_ids uuid[];
+ALTER TABLE context_entries ADD COLUMN IF NOT EXISTS scope_department_id uuid REFERENCES departments;
+ALTER TABLE context_entries ADD COLUMN IF NOT EXISTS scope_team_id uuid REFERENCES teams;
+ALTER TABLE context_entries ADD COLUMN IF NOT EXISTS scope_role_id uuid REFERENCES roles;
+ALTER TABLE companies ADD COLUMN IF NOT EXISTS context_repo_alias text;
+ALTER TABLE companies ADD COLUMN IF NOT EXISTS context_repo_revision text;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS company_repo_alias text;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS company_repo_revision text;
+
+CREATE TABLE IF NOT EXISTS company_context_locations (
+  company_id uuid PRIMARY KEY,
+  alias text NOT NULL,
+  path text NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS company_work_repositories (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  company_id uuid NOT NULL REFERENCES companies,
+  alias text NOT NULL,
+  UNIQUE(company_id,alias)
+);
+
+ALTER TABLE company_work_repositories ADD COLUMN IF NOT EXISTS sparse_paths jsonb;
+ALTER TABLE company_work_repositories ADD COLUMN IF NOT EXISTS tracker_repository text;
+
+CREATE TABLE IF NOT EXISTS context_policy_proposals (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  company_id uuid NOT NULL REFERENCES companies,
+  context_id uuid NOT NULL,
+  run_id uuid NOT NULL REFERENCES runs,
+  agent_id uuid NOT NULL REFERENCES agents,
+  title text NOT NULL,
+  proposed_body text NOT NULL,
+  reason text NOT NULL,
+  base_digest text NOT NULL,
+  status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','applied','dismissed')),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  decided_at timestamptz
+);
+CREATE UNIQUE INDEX IF NOT EXISTS policy_proposal_run_dedup ON context_policy_proposals(run_id,context_id,md5(proposed_body));
+
+CREATE TABLE IF NOT EXISTS activity_people (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  company_id uuid NOT NULL REFERENCES companies,
+  name text NOT NULL,
+  token_hash text NOT NULL UNIQUE,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS activity_person_roles (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  person_id uuid NOT NULL REFERENCES activity_people,
+  role_id uuid NOT NULL REFERENCES roles,
+  team_id uuid REFERENCES teams,
+  UNIQUE NULLS NOT DISTINCT (person_id,role_id,team_id)
+);
+CREATE INDEX IF NOT EXISTS activity_person_roles_by_role ON activity_person_roles(role_id,team_id);
+
+CREATE TABLE IF NOT EXISTS activity_workflows (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  company_id uuid NOT NULL REFERENCES companies,
+  team_id uuid REFERENCES teams,
+  kind text NOT NULL,
+  name text NOT NULL,
+  version integer NOT NULL DEFAULT 1,
+  steps jsonb NOT NULL,
+  active boolean NOT NULL DEFAULT true,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS active_activity_workflow
+  ON activity_workflows(company_id,kind,team_id) NULLS NOT DISTINCT WHERE active;
+
+CREATE TABLE IF NOT EXISTS activities (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  company_id uuid NOT NULL REFERENCES companies,
+  team_id uuid REFERENCES teams,
+  kind text NOT NULL,
+  title text NOT NULL,
+  source_type text NOT NULL,
+  source_id uuid,
+  workflow_id uuid REFERENCES activity_workflows,
+  revision integer NOT NULL DEFAULT 1,
+  step_index integer NOT NULL DEFAULT 0,
+  status text NOT NULL CHECK (status IN ('pending','awaiting_approval','ready','running','succeeded','failed','canceled','rejected')),
+  reference text,
+  evidence jsonb NOT NULL DEFAULT '{}',
+  checks jsonb NOT NULL DEFAULT '{}',
+  started_at timestamptz,
+  finished_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE(source_type,source_id)
+);
+CREATE INDEX IF NOT EXISTS activities_company_status ON activities(company_id,status,created_at DESC);
+CREATE INDEX IF NOT EXISTS activities_running_time ON activities(started_at) WHERE status='running';
+
+CREATE TABLE IF NOT EXISTS activity_events (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  company_id uuid NOT NULL REFERENCES companies,
+  activity_id uuid NOT NULL REFERENCES activities,
+  revision integer NOT NULL,
+  event_type text NOT NULL,
+  occurred_at timestamptz NOT NULL DEFAULT now(),
+  evidence jsonb NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS activity_events_company_time ON activity_events(company_id,occurred_at,id);
+CREATE INDEX IF NOT EXISTS activity_events_activity ON activity_events(activity_id,occurred_at,id);
+
+CREATE TABLE IF NOT EXISTS activity_decisions (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  activity_id uuid NOT NULL REFERENCES activities,
+  revision integer NOT NULL,
+  step_id text NOT NULL,
+  person_id uuid NOT NULL REFERENCES activity_people,
+  decision text NOT NULL CHECK(decision IN ('approve','reject')),
+  note text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE(activity_id,revision,step_id)
+);
+
+ALTER TABLE activity_people ADD COLUMN IF NOT EXISTS revoked_at timestamptz;
+
+CREATE TABLE IF NOT EXISTS chat_threads (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  company_id uuid NOT NULL REFERENCES companies,
+  title text NOT NULL,
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS chat_members (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  thread_id uuid NOT NULL REFERENCES chat_threads,
+  kind text NOT NULL CHECK (kind IN ('human','agent')),
+  participant text NOT NULL,
+  UNIQUE(thread_id,kind,participant)
+);
+CREATE INDEX IF NOT EXISTS chat_member_lookup ON chat_members(kind,participant,thread_id);
+CREATE TABLE IF NOT EXISTS chat_posts (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  thread_id uuid NOT NULL REFERENCES chat_threads,
+  kind text NOT NULL CHECK (kind IN ('human','agent')),
+  author text NOT NULL,
+  author_name text NOT NULL,
+  body text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE INDEX IF NOT EXISTS chat_post_history ON chat_posts(thread_id,created_at DESC,id DESC);
+ALTER TABLE chat_posts ADD COLUMN IF NOT EXISTS wake_agents uuid[] NOT NULL DEFAULT '{}';
+ALTER TABLE chat_posts ADD COLUMN IF NOT EXISTS reply_agents uuid[] NOT NULL DEFAULT '{}';
+
+ALTER TABLE conversation_turns ADD COLUMN IF NOT EXISTS chat_thread_id uuid REFERENCES chat_threads;
+ALTER TABLE conversation_turns ADD COLUMN IF NOT EXISTS chat_post_id uuid REFERENCES chat_posts;
+ALTER TABLE conversation_turns ADD COLUMN IF NOT EXISTS chat_reply_requested boolean NOT NULL DEFAULT true;
+DROP INDEX IF EXISTS conversation_active_agent;
+CREATE UNIQUE INDEX IF NOT EXISTS conversation_chat_response ON conversation_turns(agent_id,chat_post_id) WHERE chat_post_id IS NOT NULL;
+
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS parent_brief text;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS worker_assignment jsonb;
+
+CREATE TABLE IF NOT EXISTS conversation_jobs (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  origin_turn_id uuid NOT NULL REFERENCES conversation_turns,
+  action text NOT NULL,
+  arguments jsonb NOT NULL,
+  fingerprint text NOT NULL,
+  status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','running','succeeded','failed')),
+  lease_token uuid,
+  lease_until timestamptz,
+  result jsonb,
+  created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  UNIQUE (origin_turn_id, action, fingerprint)
+);
+CREATE INDEX IF NOT EXISTS conversation_jobs_pending ON conversation_jobs(created_at)
+  WHERE status IN ('pending','running');
+-- Deferral lets the sync transaction restore the originating turns and jobs together.
+ALTER TABLE conversation_turns ADD COLUMN IF NOT EXISTS tool_job_id uuid
+  REFERENCES conversation_jobs DEFERRABLE INITIALLY DEFERRED;
+ALTER TABLE conversation_turns ADD COLUMN IF NOT EXISTS tool_attempts integer NOT NULL DEFAULT 0;
+CREATE UNIQUE INDEX IF NOT EXISTS conversation_tool_completion ON conversation_turns(tool_job_id)
+  WHERE tool_job_id IS NOT NULL;
+DROP INDEX IF EXISTS conversation_active_direct_agent;
+CREATE UNIQUE INDEX IF NOT EXISTS conversation_active_direct_request ON conversation_turns(agent_id)
+  WHERE status IN ('queued','running') AND chat_thread_id IS NULL AND tool_job_id IS NULL;
