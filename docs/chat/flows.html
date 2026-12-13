@@ -4,6 +4,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Chats · Issue 1 design study</title>
 <style>
+:root{--control-border:#71877d}
 *{box-sizing:border-box}body{margin:auto;max-width:1176px;padding:32px;background:#f0f3ef;color:#192c29;font:16px/1.5 system-ui}
 header{border-bottom:1px solid #bdccc4;padding-bottom:20px}h1,h2,p{margin:0}h1{font-size:32px;letter-spacing:-1px}h2{font-size:21px;letter-spacing:-.4px;margin:32px 0 12px}
 small,time{font-size:14px;color:#50645e;font-weight:400}label{font:bold 12px monospace;color:#176453;letter-spacing:1px}
@@ -13,14 +14,14 @@ main,aside,article{min-width:0;overflow-wrap:anywhere}
 main{display:flex;flex-direction:column;position:relative}
 nav,.bar{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
 nav{padding:16px;border-bottom:1px solid #dce5de;font-size:18px}
-b,i{display:inline-flex;align-items:center;padding:0 12px;min-height:44px;font:600 14px system-ui;border:1px solid #a2b6ae;border-radius:10px;background:white}
+b,i{display:inline-flex;align-items:center;padding:0 12px;min-height:44px;font:600 14px system-ui;border:1px solid var(--control-border);border-radius:10px;background:white}
 i{background:#155c4c;color:white;border:0}
-.search,.field{margin:16px;padding:10px 12px;border:1px solid #9caea5;border-radius:9px;color:#50645e;background:white}
+.search,.field{margin:16px;padding:10px 12px;border:1px solid var(--control-border);border-radius:9px;color:#50645e;background:white}
 .row{padding:14px 16px;border-top:1px solid #dce5de;font-size:15px}
 .active{background:#dcf1e7;box-shadow:inset 4px 0 #155c4c}
 article{padding:20px 24px;flex:1}
 p+p,article div+p{margin-top:16px}time{margin-left:6px}
-footer{margin:12px 20px 20px;border-radius:14px;border:1px solid #889e93;padding:12px}
+footer{margin:12px 20px 20px;border-radius:14px;border:1px solid var(--control-border);padding:12px}
 footer p{padding:8px 0 20px}footer .bar{margin-top:8px}
 .hint{color:#155c4c;font-size:14px;background:#eaf5ef;padding:10px 12px;border-radius:8px}
 .fail{background:#fff0e9;color:#912f21}

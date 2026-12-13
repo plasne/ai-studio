@@ -69,7 +69,25 @@ Use 16/24px body, 14/20px metadata, 8px spacing increments, 44px minimum targets
 
 Frames 01–05 are separate examples. At 1280px keep history visible behind changes in detail. At 390px use Chats to return to history, then reopen a row to reach detail. Tab moves through visible controls in reading order. Enter or Space activates buttons. In the recipient picker, type to filter, use arrows to highlight, Enter to toggle and Escape to close. Announce the selection count. The pointer equivalent is to click or tap the same options. On opening a new draft move focus to the picker, and on returning to history restore the triggering control.
 
-Run each row with pointer and keyboard at 1280 and 390px, then check 320px reflow, 200% zoom and VoiceOver with Safari. Capture screen, focus and request evidence against each row.
+### Control border contrast
+
+The outlined controls, search and text fields, and composer share the border color `#71877d`. Ratios use sRGB relative luminance and are rounded to two decimals. The search field also borders the off-white history rail. [Product Owner review](https://github.com/plasne/ai-studio/pull/2#pullrequestreview-6322137686)
+
+| Boundary | Adjacent color | Before | After |
+|---|---|---|---|
+| Outlined control | White `#ffffff` | `#a2b6ae` · 2.13:1 | 3.84:1 |
+| Search and text fields | White `#ffffff` | `#9caea5` · 2.33:1 | 3.84:1 |
+| Search field | History rail `#fbfcfa` | `#9caea5` · 2.26:1 | 3.73:1 |
+| Composer | White `#ffffff` | `#889e93` · 2.85:1 | 3.84:1 |
+
+### Verification checklist
+
+- **Static study and previews.** Review the visible control boundaries, text and layout at 1280 and 390px. Use the frames to review the selected row stripe, example focus ring on Cancel, and visible states alongside the interaction contract below.
+- **Keyboard in the implementation.** Verify tab order, visible focus on each control, picker and dialog navigation, focus restoration and the composer shortcuts, including IME confirmation.
+- **Pointer in the implementation.** Verify click and tap targets, navigation and actions, image selection and drop, and confirmation, cancellation and retry.
+- **Assistive technology in the implementation.** With VoiceOver and Safari, verify names, roles, selection and dialog focus, then confirm that delivery, errors and completed replies are announced once. Check that streaming chunks and restored history stay out of live announcements.
+
+Run each scenario with pointer and keyboard at 1280 and 390px, then check 320px reflow and 200% zoom. Capture screen, focus and request evidence against each row.
 
 | #1 criterion and evidence | Exercise | Pass condition |
 |---|---|---|
@@ -82,4 +100,4 @@ Run each row with pointer and keyboard at 1280 and 390px, then check 320px reflo
 | 7 · Delete · §05, frame 05 | Cancel via Escape and button, deny, retry, remove middle and last rows, send concurrently as another member | Correct target named. Cancel and denial preserve access. Success selects a valid successor or empty state. New activity resurfaces history under proposed scope. |
 | 8 · Access · §§02–05, all frames | Tab through each pane and modal. Test long URLs, offline reload, empty results and loading with a screen reader | Focus visible and restored, controls named, actions reachable, state changes announced once, no page overflow. |
 
-Design evidence only. The PDFs are static print renders with layout adjustments for the renderer. Browser interactions, API fault injection, screen reader behavior and product approval remain unverified.
+The PDFs are static print renders with layout adjustments for the renderer. Implementation checks and product approval are pending.
