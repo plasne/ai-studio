@@ -258,6 +258,8 @@ function render() {
     const searchFocused = search && focused === search;
     const chatFocused = focused?.id === 'chat-draft';
     const firstMessageFocused = focused?.closest('.chat-first-message');
+    const firstMessageContent = content.querySelector('.chat-first-content');
+    const firstMessageScroll = firstMessageContent?.scrollTop;
     const chatSearchFocused = focused?.id === 'chat-search';
     const chatMoreFocused = focused?.id === 'chat-more-summary';
     const previousMore = content.querySelector('.chat-more');
@@ -270,7 +272,6 @@ function render() {
     const firstMessageRoot = $('#chat-first-message');
     if (firstMessageRoot) {
       state.chats.firstMessage.mount(firstMessageRoot, state.chats.list);
-      if (firstMessageFocused && focused.isConnected) focused.focus({ preventScroll: true });
     }
     const composer = $('#chat-composer');
     const images = composer && existingChatImages();
@@ -279,6 +280,8 @@ function render() {
       syncExistingImageDraft();
     }
     sizeChatLayout();
+    if (firstMessageContent?.isConnected) firstMessageContent.scrollTop = firstMessageScroll;
+    if (firstMessageFocused && focused.isConnected) focused.focus({ preventScroll: true });
     if (issueResetStatus.textContent && !content.querySelector('#issue-filters')) issueResetStatus.textContent = '';
     if (chatFocused) {
       const draft = $('#chat-draft');
@@ -1481,12 +1484,14 @@ function renderChatThread(chat, list, thread) {
       <details class="chat-more" data-thread="${escape(thread.chat.id)}"><summary id="chat-more-summary">More</summary>
         ${button('Hide for me', 'chat-hide', thread.chat.id)}
       </details></header>
+    <div class="chat-thread-notices">
     ${chat.error ? chatStatus('Chat update failed', chat.error, button('Retry', 'chat-refresh')) : ''}
     ${chat.historyRestore?.pending || chat.newPosts ? `<div class="actions chat-history-notice">
       <span data-chat-status>${chat.historyRestore?.pending ? 'Restoring saved position…'
         : `${chat.newPosts} new ${chat.newPosts === 1 ? 'post' : 'posts'}`}</span>
       ${button('Jump to latest', 'chat-jump-latest')}</div>` : ''}
     ${chat.positionNotice ? `<p class="chat-history-notice" data-chat-status>${escape(chat.positionNotice)}</p>` : ''}
+    </div>
     <div class="chat-timeline" role="region" aria-label="Chat messages" data-thread="${escape(thread.chat.id)}" tabindex="0" id="chat-timeline">
     ${chat.cursor && !chat.historyRestore?.pending ? button(chat.earlierFailed ? 'Retry earlier messages' : 'Earlier messages', 'chat-earlier') : ''}
     ${chat.earlierFailed ? '<p class="subtext" data-chat-status>Couldn’t load earlier messages.</p>' : ''}

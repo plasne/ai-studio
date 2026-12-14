@@ -138,6 +138,35 @@ h3 {font-size:15px; font-weight:680}
   .chat-heading,.chat-timeline {padding:12px 16px}
   .chat-composer {margin-inline:8px}
 }
+@media (max-height:500px) {
+  #content:has(.chat-layout) {padding-block:8px}
+  .chat-layout {height:max(220px,calc(var(--chat-viewport,100dvh) - var(--chat-top,100px) - 8px))}
+  .chat-heading {padding-block:8px}
+  .chat-members[open] p {max-height:40px; overflow:auto}
+  .chat-timeline {padding-block:8px}
+  .chat-composer {display:flex; flex-direction:column; gap:4px; margin-block:4px 8px; padding:8px}
+  .chat-composer textarea {flex:0 1 auto}
+  .chat-send-actions {flex-wrap:nowrap}
+  .chat-ask,#chat-mentions {max-height:44px; overflow:auto}
+  #chat-image-composer:not(:empty),#chat-image-review:not(:empty) {max-height:48px; overflow:auto}
+  @container (width < 824px) {
+    .chat-layout[data-pane=detail] .chat-detail:has(.chat-heading) {
+      display:grid;
+      grid-template-columns:auto minmax(0,1fr);
+      grid-template-rows:auto auto minmax(24px,1fr) minmax(0,auto);
+    }
+    .chat-detail .chat-back {grid-area:1 / 1; padding:8px 0 0 8px}
+    .chat-detail .chat-heading {grid-area:1 / 2}
+    .chat-thread-notices {grid-area:2 / 1 / 3 / -1; max-height:64px; overflow:auto}
+    .chat-thread-notices .chat-state {padding-block:4px}
+    .chat-timeline {grid-area:3 / 1 / 4 / -1}
+    .chat-composer {grid-area:4 / 1 / 5 / -1; max-height:none}
+  }
+  @container (480px <= width < 824px) {
+    .chat-heading {display:flex; align-items:baseline; gap:8px}
+    .chat-members {min-width:0}
+  }
+}
 .panel-head {min-height:63px; border-bottom:1px solid var(--line); padding:13px 17px; display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap}
 .issue-filters {display:grid; grid-template-columns:minmax(0,1.4fr) minmax(0,1fr) minmax(0,1.4fr); align-items:end; gap:10px; padding:13px 17px; border-bottom:1px solid var(--line)}
 .issue-filters > .button {justify-self:start}
@@ -387,16 +416,19 @@ button.org-disclosure:hover {background:var(--paper)}
 .chat-draft-badge {color:#274a40; background:#e6f1eb; border-radius:4px; padding:0 6px; font-size:14px}
 .chat-saved-revision {padding:8px 0; overflow-wrap:anywhere}
 .chat-saved-revision p {white-space:pre-wrap}
-.chat-first-message {padding:16px; display:grid; gap:12px; min-width:0; overflow-wrap:anywhere}
-.chat-first-message .chat-heading {padding:0; border:0}
-.chat-first-message .actions {flex-wrap:wrap}
+.chat-first-message {height:100%; display:grid; grid-template-rows:minmax(0,auto) auto auto; align-content:start; min-width:0; overflow-wrap:anywhere}
+.chat-first-content {overflow:auto; overscroll-behavior:contain; padding:16px}
+.chat-first-message .chat-heading {padding:0; margin-bottom:12px; border:0}
+.chat-first-notices {max-height:calc(.25 * var(--chat-viewport,100dvh)); overflow:auto; padding-inline:16px; overscroll-behavior:contain}
+.chat-first-actions {padding:8px 16px; border-top:1px solid var(--line)}
+.chat-first-actions button[type=submit] {margin-inline-start:auto}
 .chat-first-fields {display:grid; gap:12px; min-width:0; margin:0; padding:0; border:0}
 .chat-first-legend {font-weight:600; margin-bottom:8px}
 .chat-first-message p {margin:4px 0}
 .chat-first-message .assignment-picker {min-width:0; margin:8px 0}
 .chat-first-message .assignment-options {max-height:12rem; overflow:auto}
 .chat-first-message .chat-first-fields :is(input,textarea,select) {max-width:100%}
-#chat-first-message {min-height:0; overflow:auto; overscroll-behavior:contain}
+#chat-first-message {flex:1; min-height:0}
 
 .chat-images {display:flex; flex-wrap:wrap; align-items:center; gap:8px}
 .chat-image-picker {position:relative; overflow:hidden; cursor:pointer}

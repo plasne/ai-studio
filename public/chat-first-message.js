@@ -46,7 +46,12 @@ export class FirstMessage {
     this.render();
     if (this.form) {
       this.mount(document.querySelector("#chat-first-message"), this.list);
-      this.form.elements.query.focus();
+      const action = this.form.querySelector('[type=submit]');
+      const locked = this.form.elements.query.matches(':disabled');
+      const target = locked
+        ? (action.disabled ? this.form.querySelector('[data-command=back]') : action)
+        : this.form.elements.query;
+      target.focus();
     }
   }
 
@@ -108,22 +113,26 @@ export class FirstMessage {
     const draft = this.active;
     const form = this.form = document.createElement('form');
     form.className = 'chat-first-message';
-    form.innerHTML = `<div class="chat-heading"><h2>New chat</h2></div>
-      <fieldset class="chat-first-fields">
-        <legend class="chat-first-legend">Visible to</legend>
-        <label class="field"><span>Find people and agents</span><input name="query" type="search" autocomplete="off"></label>
-        <div data-first="picker"></div>
-        <label class="field"><span>Chat name (optional)</span><input name="title" maxlength="160" value="${this.escape(draft.title)}"></label>
-        <label class="field"><span>Message</span><textarea data-chat-draft name="body" rows="1" maxlength="20000" placeholder="Write a message or @mention someone">${this.escape(draft.body)}</textarea></label>
-        <div data-first="mentions"></div>
-        <div data-first="asks"></div>
-      </fieldset>
-      <div data-first="images"></div>
-      <div data-first="image-review" aria-live="polite"></div>
-      <div data-first="review"></div>
-      <p class="form-error" data-first="error" role="alert" hidden></p>
-      <p class="subtext" data-first="status" role="status"></p>
-      <div class="actions">
+    form.innerHTML = `<div class="chat-first-content">
+        <div class="chat-heading"><h2>New chat</h2></div>
+        <fieldset class="chat-first-fields">
+          <legend class="chat-first-legend">Visible to</legend>
+          <label class="field"><span>Find people and agents</span><input name="query" type="search" autocomplete="off"></label>
+          <div data-first="picker"></div>
+          <label class="field"><span>Chat name (optional)</span><input name="title" maxlength="160" value="${this.escape(draft.title)}"></label>
+          <label class="field"><span>Message</span><textarea data-chat-draft name="body" rows="1" maxlength="20000" placeholder="Write a message or @mention someone">${this.escape(draft.body)}</textarea></label>
+          <div data-first="mentions"></div>
+          <div data-first="asks"></div>
+        </fieldset>
+        <div data-first="images"></div>
+      </div>
+      <div class="chat-first-notices">
+        <div data-first="image-review" aria-live="polite"></div>
+        <div data-first="review"></div>
+        <p class="form-error" data-first="error" role="alert" hidden></p>
+        <p class="subtext" data-first="status" role="status"></p>
+      </div>
+      <div class="actions chat-first-actions">
         <button class="button" type="button" data-command="back">Back</button>
         <button class="button" type="button" data-command="discard">Discard draft</button>
         <button class="button button--primary" type="submit">Send</button>
@@ -268,6 +277,7 @@ export class FirstMessage {
     const selected = [...draft.people, ...draft.agents].map(id => all.find(member => member.id === id) ??
       { id, name: 'Unavailable participant', kind: draft.people.includes(id) ? 'people' : 'agents' });
     const tokens = this.mentions(selected, draft.body, draft.mentions);
+    const ambiguous = Map.groupBy(tokens.filter(token => token.candidates.length > 1), token => token.name);
     const agents = selected.filter(member => member.kind === 'agents');
     const direct = selected.length === 1 && agents.length === 1;
     const requested = new Set([...draft.asks, ...tokens.filter(token => token.choice?.kind === 'agents').map(token => token.choice.id),
@@ -313,16 +323,25 @@ export class FirstMessage {
       ${!eligible.length ? '<p>No other participants are available. Contact your operator.</p>' :
         !eligible.some(member => this.label(member).toLowerCase().includes(query)) ? '<p>No matching participants.</p>' : ''}
       <p class="subtext" role="status">${selected.length} selected</p>`);
-    set('mentions', tokens.filter(token => token.candidates.length !== 1).map(token => `<div class="actions">
-      ${token.candidates.length ? `<label>Choose identity for @${escape(token.name)}
-        <select data-mention="${escape(token.name)}"><option value="">Choose</option>${token.candidates.map(member =>
-          `<option value="${escape(member.id)}"${token.choice?.id === member.id ? ' selected' : ''}>${escape(this.label(member))}</option>`).join('')}</select>
-      </label>` : `<label>Unknown mention @${escape(token.name)}
+    const identityChoices = [...ambiguous].map(([name, occurrences]) => {
+      const [{ candidates, choice }] = occurrences;
+      return `<div class="actions">
+        <label>Choose identity for @${escape(name)}
+          <select data-mention="${escape(name)}"><option value="">Choose</option>${candidates.map(member =>
+            `<option value="${escape(member.id)}"${choice?.id === member.id ? ' selected' : ''}>${escape(this.label(member))}</option>`).join('')}</select>
+        </label>
+        ${occurrences.length > 1 ? `<p class="subtext">Applies to all ${occurrences.length} occurrences of @${escape(name)}.</p>` : ''}
+        ${occurrences.map((token, index) => `<button class="button" type="button" data-command="plain" data-index="${token.index}">Use plain text${occurrences.length > 1 ? ` for occurrence ${index + 1}` : ''}</button>`).join('')}
+      </div>`;
+    });
+    const unknownChoices = tokens.filter(token => !token.candidates.length).map(token => `<div class="actions">
+      <label>Unknown mention @${escape(token.name)}
         <select data-suggest-name="${escape(token.name)}" data-index="${token.index}"><option value="">Choose a participant</option>
         ${selected.map(member => `<option value="${escape(member.id)}">${escape(this.label(member))}</option>`).join('')}</select>
-      </label>`}
+      </label>
       <button class="button" type="button" data-command="plain" data-index="${token.index}">Use plain text</button>
-      </div>`).join(''));
+      </div>`);
+    set('mentions', [...identityChoices, ...unknownChoices].join(''));
     set('asks', `<fieldset class="assignment-picker"><legend>Ask to reply</legend>
       ${direct ? '<p class="subtext">Direct chats ask their agent when available.</p>' : agents.filter(agent => agent.canReply || requested.has(agent.id))
         .map(agent => `<label><input type="checkbox" name="asks" value="${escape(agent.id)}"${draft.asks.includes(agent.id) ? ' checked' : ''}> ${escape(this.label(agent))}</label>`).join('')}
@@ -363,6 +382,8 @@ export class FirstMessage {
 
   async send(draft, textOnly = false) {
     if (this.sending.has(draft)) return;
+    const form = this.form;
+    const focused = document.activeElement;
     const retry = Boolean(draft.operation);
     textOnly ||= Boolean(draft.confirmTextOnly);
     if (!retry && (textOnly ? !draft.body.trim() : this.form?.querySelector('[type=submit]').disabled)) return;
@@ -400,6 +421,9 @@ export class FirstMessage {
       this.sending.delete(draft);
       this.save(draft);
       this.update();
+      if (draft.error && form === this.form && form.contains(focused) && document.activeElement === document.body) {
+        form.elements.body.focus();
+      }
     }
   }
 
