@@ -82,6 +82,9 @@ small,.muted,time { color:var(--cp-text-muted) }
 .mast { grid-column:1/-1; display:flex; align-items:center; padding:0 16px; justify-content:space-between; border-bottom:1px solid var(--cp-border); background:var(--cp-bg-elevated); font-size:13px }
 .brand { letter-spacing:.14em; font-weight:750; text-transform:uppercase }
 .mark { color:var(--cp-accent); margin-right:8px }
+.unread { color:var(--cp-accent); font-size:11px; font-weight:650; letter-spacing:0; text-transform:none; white-space:nowrap }
+.unread::before { content:""; display:inline-block; width:6px; height:6px; border-radius:50%; background:currentColor; margin-inline:6px 4px; vertical-align:2px }
+.fixture { font-size:12px; min-height:32px; padding:0 4px; white-space:nowrap }
 .rail { overflow:auto; padding:16px 12px; border-right:1px solid var(--cp-border) }
 .rail-top,.row,.toolbar,.meta,.dialog-actions,.chips { display:flex; align-items:center; gap:8px }
 .rail-top { justify-content:space-between; margin-bottom:12px }
@@ -107,6 +110,8 @@ input[type=search] { width:100%; min-height:44px; background:var(--cp-surface); 
 .reading { max-width:680px; padding:16px 20px; margin:auto; overflow-wrap:anywhere }
 .date { display:flex; align-items:center; gap:12px; letter-spacing:.14em; text-transform:uppercase; font-size:11px; color:var(--cp-text-muted) }
 .date::after { content:""; flex:1; height:1px; background:var(--cp-border) }
+.unread-divider { display:flex; align-items:center; gap:8px; margin:12px 0 0; color:var(--cp-text-muted); font-size:12px; font-weight:600 }
+.unread-divider::after { content:""; flex:1; height:1px; background:var(--cp-border) }
 .post { margin:12px 0; padding:0 12px; border-inline-start:2px solid var(--cp-border); line-height:1.45 }
 .post.mine { border-inline-start-color:var(--cp-accent) }
 .meta { flex-wrap:wrap; font-size:13px; min-height:28px; gap:8px }
@@ -178,7 +183,7 @@ dialog p { margin:4px 0 8px }
 }
 </style>
 <div class="shell" id="shell">
-  <div class="mast"><span class="brand"><span class="mark" aria-hidden="true">◆</span>AI Studio / Chat</span><small>Interactive design study</small></div>
+  <div class="mast"><span class="brand"><span class="mark" aria-hidden="true">◆</span>AI Studio / Chat <span class="unread" id="chat-unread" hidden>Unread<span class="sr"> activity</span></span></span><small id="study-label">Interactive design study</small><button class="fixture" id="queue-arrivals" hidden>Queue demo arrivals</button></div>
   <aside class="rail" aria-label="Chats">
     <div class="rail-top"><h2>Chats</h2><button class="new" id="new">+ New chat</button></div>
     <input type="search" id="search" aria-label="Search chats" placeholder="Search chats">
@@ -211,6 +216,7 @@ dialog p { margin:4px 0 8px }
 </div>
 <div id="notice" role="status" hidden></div>
 <div id="announcement" class="sr" role="status"></div>
+<div id="unread-announcement" class="sr" role="status"></div>
 <dialog id="modal" aria-labelledby="modal-title"><div id="modal-body"></div></dialog>
 <script>
 'use strict';
@@ -263,6 +269,32 @@ let chats = [
   ...(scenario === 'delete-types' ? [{id:'mara', title:'Mara Vale', members:['mara'], posts:[], preview:'Direct chat'}] : []),
 ];
 if (scenario === 'action') intake.push({id:'need1', kind:'action', text:'Atlas needs your approval before it can continue.'});
+const initiallyRead = new Set(intake.map(post => post.id));
+const unreadDemo = scenario === 'unread';
+const demoBatch = [
+  {id:'batch-prejoin', kind:'user', beforeJoin:true, by:'Ivo Reed', time:'09:00', text:'Pre-join fixture, not visible'},
+  {id:'batch-worker', kind:'worker', text:'Worker fixture, not visible'},
+  {id:'batch-human', kind:'user', by:'Mara Vale', time:'10:42', text:'The printed maps are at the visitor desk. I left two spares for the morning crew.'},
+  {id:'batch-reply', kind:'reply', by:'Quill', time:'10:42', text:'I added a note about the spare maps to the handoff checklist.', run:'R18'},
+];
+let batchQueued = false;
+if (unreadDemo) {
+  const history = [
+    'The north gate opens at eight. The volunteer crew will meet at the shelter.',
+    'The west loop is open again. Use the marked path around the wet section.',
+    'We checked the distance markers against the map and corrected the last turn.',
+    'The trailhead shelter has a noticeboard for seasonal closures.',
+    'The printed guide now uses the same trail names as the signs.',
+    'The water refill is beside the visitor desk. The outdoor tap is closed.',
+    'The short loop takes about forty minutes from the visitor desk.',
+    'We left the old map at the desk as a reference for the morning crew.',
+    'The new route card has a large-print version next to the standard stack.',
+    'Please leave the first stack on the left so visitors can reach it easily.',
+  ].map((text, i) => ({id:`history-${i}`, kind:'user', by:'Mara Vale', time:`10:${29 + i}`, text}));
+  history.forEach(post => initiallyRead.add(post.id));
+  chats[0].posts.push(...history, {id:'return-reply', kind:'reply', by:'Atlas', time:'10:40',
+    text:'The route card and the large-print copy are ready for a final check.', run:'R17'});
+}
 let next = 0, nextRun = 19, selected, unavailableLink = false, returnTo, noticeTimer, picker, deleteFailed = false, sendFailed = false;
 const drafts = {};
 const draft = () => drafts[selected] ??= {text:'', members:[], files:[], ask:null, position:null};
@@ -273,15 +305,22 @@ const modal = $('modal');
 const timeline = document.querySelector('.timeline');
 const storage = `compact-chat-study:${scenario ?? 'normal'}`;
 const deletionStorage = `${storage}:deleted`;
+const unreadStorage = `${storage}:read:demo-viewer`;
 let deleted = new Set();
+let read = new Set();
+let batchDelivered = false;
 let storageFailed = false;
 try {
   deleted = new Set(JSON.parse(sessionStorage.getItem(deletionStorage) ?? '[]'));
   const saved = JSON.parse(sessionStorage.getItem(storage) ?? '{}');
   for (const [id, value] of Object.entries(saved)) if (!deleted.has(id)) drafts[id] = {...value};
+  const savedUnread = JSON.parse(sessionStorage.getItem(unreadStorage) ?? '{}');
+  read = new Set(savedUnread.read ?? []);
+  batchDelivered = unreadDemo && savedUnread.batchDelivered === true;
 } catch { storageFailed = true; }
+if (batchDelivered && !deleted.has('field')) chats[0].posts.push(...demoBatch);
 const incoming = chats.find(chat => chat.id === params.get('activity'));
-if (incoming) {
+if (incoming && !deleted.has(incoming.id)) {
   incoming.posts.push({id:'later', kind:'reply', by:person(incoming.members[0]).name, time:'Now', text:'Later fixture message'});
   incoming.preview = 'Later fixture message';
   chats = [incoming, ...chats.filter(chat => chat !== incoming)];
@@ -300,6 +339,7 @@ function announce(text) {
   noticeTimer = setTimeout(() => { $('notice').hidden = true; }, 4000);
 }
 function openDialog(title, body, origin, focusId) {
+  dwell.clear();
   if (!modal.open) returnTo = origin;
   $('modal-body').innerHTML = `<h2 id="modal-title">${escape(title)}</h2>${body}`;
   if (!modal.open) modal.showModal();
@@ -315,10 +355,11 @@ function list() {
   $('chat-list').innerHTML = `${drafts.new?.members.length || drafts.new?.text || drafts.new?.files.length ?
     '<button class="thread" id="resume">Resume draft<small>Only in this tab</small></button>' : ''}${rows.map(c =>
     `<button class="thread" id="thread-${c.id}" data-chat="${c.id}" ${selected === c.id ? 'aria-current="true"' : ''}>
-    <strong>${escape(c.title)}</strong><small>${escape(c.preview)}${drafts[c.id]?.text ? ' · Draft' : ''}</small></button>`
+    <strong>${escape(c.title)}</strong><span class="unread" data-unread hidden>Unread</span><small>${escape(c.preview)}${drafts[c.id]?.text ? ' · Draft' : ''}</small></button>`
   ).join('') || `<p class="muted">${visible.length ? 'No matching chats.' : 'No chats in your list.'}</p>`}`;
+  updateIndicators();
 }
-function environmentLabel(post) {
+function environmentLabel(post, chat = active()) {
   const from = runs[post.previousRun], to = runs[post.run];
   if (!from || !to || from.agent !== to.agent || from.pending || to.pending) return '';
   const changed = field => from[field] && to[field] && from[field] !== to[field];
@@ -328,16 +369,38 @@ function environmentLabel(post) {
     changed('model') && `Model: ${to.model}`,
   ].filter(Boolean);
   if (!changes.length) return '';
-  return `${members().filter(id => person(id).kind === 'Agent').length > 1 ? `${person(to.agent).name}: ` : ''}${changes.join(' · ')}`;
+  return `${chat.members.filter(id => person(id).kind === 'Agent').length > 1 ? `${person(to.agent).name}: ` : ''}${changes.join(' · ')}`;
+}
+function visiblePosts(chat) {
+  return [...new Map((chat?.posts ?? []).map(post => [post.id, post])).values()].filter(post =>
+    !post.beforeJoin && (['user','reply','action'].includes(post.kind) ||
+      (post.kind === 'environment' && environmentLabel(post, chat))));
+}
+const readKey = (chat, post) => `${chat.id}:${post.id}`;
+function unreadPosts(chat) {
+  if (!chat || deleted.has(chat.id)) return [];
+  return visiblePosts(chat).filter(post => post.by !== 'You' && !(post.kind === 'reply' && post.state) &&
+    !initiallyRead.has(post.id) && !read.has(readKey(chat, post)));
+}
+function updateIndicators() {
+  const unreadChats = new Set(visibleChats().filter(chat => unreadPosts(chat).length).map(chat => chat.id));
+  $('chat-unread').hidden = !unreadChats.size;
+  for (const row of $('chat-list').querySelectorAll('[data-chat]')) {
+    row.querySelector('[data-unread]').hidden = !unreadChats.has(row.dataset.chat);
+  }
+}
+function persistUnread() {
+  try { sessionStorage.setItem(unreadStorage, JSON.stringify({read:[...read], batchDelivered})); }
+  catch { announce('Read status could not be saved in this preview. It may return on reload.'); }
 }
 function postMarkup(post) {
+  const entry = `data-post="${post.id}"`;
   if (post.kind === 'environment') {
     const label = environmentLabel(post);
-    return label ? `<div class="event"><button data-run="${post.run}">${escape(label)} · View run ${post.run}</button></div>` : '';
+    return `<div ${entry} class="event"><button data-run="${post.run}">${escape(label)} · View run ${post.run}</button></div>`;
   }
-  if (post.kind === 'action') return `<div class="event"><button id="action-required" aria-label="Action required: review request">${escape(post.text)} Review request</button></div>`;
-  if (!['user','reply'].includes(post.kind)) return '';
-  return `<article data-post="${post.id}" class="post ${post.kind === 'user' ? 'mine' : ''}">
+  if (post.kind === 'action') return `<div ${entry} class="event"><button id="action-required" aria-label="Action required: review request">${escape(post.text)} Review request</button></div>`;
+  return `<article ${entry} class="post ${post.by === 'You' ? 'mine' : ''}">
     <div class="meta"><strong>${escape(post.by)}</strong><time>${post.time}</time>
       ${post.state ? `<span class="muted">${post.state}</span>` : ''}
       ${post.run && post.state !== 'Queued' ? `<button data-run="${post.run}">Run ${post.run}</button>` : ''}</div>
@@ -348,22 +411,63 @@ function postMarkup(post) {
   </article>`;
 }
 function renderTimeline(follow = false) {
-  const posts = active()?.posts ?? [];
-  const unique = [...new Map(posts.map(p => [p.id, p])).values()];
-  const markup = unique.map(postMarkup).join('');
+  const chat = active();
+  const first = unreadPosts(chat)[0]?.id;
+  const markup = visiblePosts(chat).map(post => {
+    const body = postMarkup(post);
+    return post.id === first ? `<p class="unread-divider" id="unread-divider" role="separator" aria-label="New since you last viewed"><span aria-hidden="true">New since you last viewed</span></p>${body}` : body;
+  }).join('');
   const html = markup ? `<div class="date">Today / Conversation</div>${markup}` :
     `<p class="muted">${unavailableLink ? 'This thread is not available in your chat view. Return to Chats to see your conversations.' : selected === 'new' ? 'Pick recipients, then send the first message.' : active() ? 'No messages yet.' : 'Select a chat or start a new one.'}</p>`;
   const reading = $('reading');
+  const divider = $('unread-divider');
+  if (divider && divider.nextElementSibling?.dataset.post !== first) divider.remove();
   const template = document.createElement('template');
   template.innerHTML = html;
-  const current = [...reading.children];
-  const desired = [...template.content.children];
-  desired.forEach((node, i) => {
-    if (!current[i]) reading.append(node);
-    else if (node.outerHTML !== current[i].outerHTML) current[i].replaceWith(node);
+  const key = node => node.dataset.post ?? (node.id || node.tagName);
+  const current = new Map([...reading.children].map(node => [key(node), node]));
+  const desired = [...template.content.children].map(node => {
+    const old = current.get(key(node));
+    current.delete(key(node));
+    if (old?.outerHTML === node.outerHTML) return old;
+    old?.replaceWith(node);
+    return node;
   });
-  current.slice(desired.length).forEach(node => node.remove());
+  current.forEach(node => node.remove());
+  desired.forEach((node, i) => {
+    if (reading.children[i] !== node) reading.insertBefore(node, reading.children[i] ?? null);
+  });
   if (follow) timeline.scrollTop = timeline.scrollHeight;
+}
+function showUnread() {
+  const divider = $('unread-divider');
+  if (divider) timeline.scrollTop += divider.getBoundingClientRect().top - timeline.getBoundingClientRect().top;
+  return Boolean(divider);
+}
+const dwell = new Map();
+function observeRead(now = performance.now()) {
+  const chat = active();
+  const bounds = timeline.getBoundingClientRect();
+  const eligible = new Set();
+  let changed = false;
+  if (chat && bounds.height && document.hasFocus() && document.visibilityState === 'visible' && !modal.open) {
+    for (const post of unreadPosts(chat)) {
+      const rect = $('reading').querySelector(`[data-post="${post.id}"]`).getBoundingClientRect();
+      const shown = Math.min(rect.bottom, bounds.bottom) - Math.max(rect.top, bounds.top);
+      if (shown < Math.min(48, rect.height)) continue;
+      eligible.add(post.id);
+      if (!dwell.has(post.id)) dwell.set(post.id, now);
+      if (now - dwell.get(post.id) < 1000) continue;
+      read.add(readKey(chat, post));
+      changed = true;
+    }
+  }
+  for (const id of dwell.keys()) if (!eligible.has(id)) dwell.delete(id);
+  if (changed) {
+    persistUnread();
+    renderTimeline();
+    updateIndicators();
+  }
 }
 function effectiveAsk() {
   const agents = members().filter(id => person(id).kind === 'Agent');
@@ -412,13 +516,14 @@ function render(follow = true) {
 }
 function select(id) {
   if (selected) draft().position = timeline.scrollHeight - timeline.clientHeight - timeline.scrollTop;
+  dwell.clear();
   selected = id;
   unavailableLink = false;
   persist();
   $('shell').classList.remove('browse');
   render();
-  if (draft().position != null) timeline.scrollTop -= draft().position;
-  $('title').focus();
+  if (!showUnread() && draft().position != null) timeline.scrollTop -= draft().position;
+  $('title').focus({preventScroll:true});
 }
 $('chat-list').onclick = e => {
   const id = e.target.closest('[data-chat]')?.dataset.chat;
@@ -428,7 +533,9 @@ $('chat-list').onclick = e => {
 $('search').oninput = list;
 $('new').onclick = () => { select('new'); openPicker($('add')); };
 $('back').onclick = () => {
+  dwell.clear();
   $('shell').classList.add('browse');
+  $('unread-announcement').textContent = '';
   ($(`thread-${selected}`) ?? $('resume') ?? $('new')).focus();
 };
 function openPicker(origin) {
@@ -572,6 +679,10 @@ function showDelete() {
       return;
     }
     deleted = updated;
+    if (chat.id === 'field') {
+      $('queue-arrivals').hidden = true;
+      $('unread-announcement').textContent = '';
+    }
     delete drafts[chat.id]; persist();
     selected = remaining[index + 1]?.id ?? remaining[index - 1]?.id ?? null;
     $('search').value = '';
@@ -670,7 +781,8 @@ function startReply(chat, post) {
     post.state = 'Responding';
     post.text = 'I can turn those notes into';
     const update = () => {
-      if (active() !== chat) return;
+      updateIndicators();
+      if (active() !== chat || deleted.has(chat.id)) return;
       const follow = timeline.scrollHeight - timeline.clientHeight - timeline.scrollTop < 48;
       const focused = document.activeElement?.dataset.stop === post.id;
       renderTimeline(follow);
@@ -712,8 +824,34 @@ $('reading').onclick = e => {
 };
 if (!selected && !unavailableLink) $('shell').classList.add('browse');
 render();
+showUnread();
 if (unavailableLink) $('title').focus();
-else if (selected && params.has('focus')) $('message').focus();
-if (incoming && !deleted.has(incoming.id)) announce('New message in your chats.');
+else if (selected && params.has('focus')) $('message').focus({preventScroll:true});
+setInterval(observeRead, 100);
+timeline.addEventListener('scroll', () => observeRead(), {passive:true});
+window.addEventListener('blur', () => dwell.clear());
+document.addEventListener('visibilitychange', () => dwell.clear());
+modal.addEventListener('close', () => dwell.clear());
+if (unreadDemo) {
+  $('study-label').hidden = true;
+  const queue = $('queue-arrivals');
+  queue.hidden = batchDelivered || deleted.has('field');
+  queue.onclick = () => {
+    if (batchQueued || batchDelivered) return;
+    batchQueued = true;
+    queue.setAttribute('aria-disabled', 'true');
+    queue.textContent = 'Batch queued';
+    setTimeout(() => {
+      if (deleted.has('field')) return;
+      batchDelivered = true;
+      queue.textContent = 'Batch arrived';
+      chats.find(chat => chat.id === 'field').posts.push(...demoBatch);
+      persistUnread();
+      if (selected === 'field') renderTimeline();
+      updateIndicators();
+      $('unread-announcement').textContent = 'New activity in Trail guide.';
+    }, 3500);
+  };
+}
 </script>
 </html>

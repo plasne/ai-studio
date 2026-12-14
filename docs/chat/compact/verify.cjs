@@ -181,7 +181,7 @@ async function main() {
       checks.push('Action-required disclosure and separate authorized diagnostics preview');
 
       await visit('case=delete-fail&activity=field');
-      assert.match(await page.locator('#notice').innerText(), /New message/);
+      assert.equal(await page.locator('#chat-unread').isVisible(), true);
       assert.equal(await page.getByLabel('Transcript').getByText('Later fixture message', {exact:true}).isVisible(), true);
       await page.locator('#message').fill('Keep this draft');
       await page.locator('#file').setInputFiles({name:'sample.png', mimeType:'image/png', buffer:pixel});
@@ -281,7 +281,101 @@ async function main() {
       assert.equal(await page.locator('.post.mine').count(), 2);
       assert.equal(await page.getByRole('img', {name:'sample.png'}).count(), 1);
       checks.push('Draft text/image restore, Shift+Enter and synthetic IME guard, send rejection/retry, reply stop/partial/retry without repost or rebinding older receipt');
-      results.push({viewport,dimensions,checks});
+
+      const unreadVisit = () => visit('case=unread&thread=signs');
+      const browse = async () => { if (width === 390) await button('Back to chats').press('Enter'); };
+      const field = page.locator('#thread-field');
+      const badge = page.locator('#chat-unread');
+      const divider = page.getByRole('separator', {name:'New since you last viewed'});
+      const firstUnread = () => divider.evaluate(el => el.nextElementSibling.dataset.post);
+      const geometry = () => page.evaluate(() => {
+        const layout = document.querySelector('.timeline');
+        const box = el => {
+          const {x,y,width,height} = el.getBoundingClientRect();
+          return {x,y,width,height};
+        };
+        const anchor = [...layout.querySelectorAll('[data-post]')].find(
+          el => el.getBoundingClientRect().bottom > layout.getBoundingClientRect().top + 1);
+        const controls = Object.fromEntries(['attach','send'].map(id => {
+          const rect = box(document.getElementById(id));
+          return [id, {...rect, hit:document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2)?.closest('button')?.id}];
+        }));
+        return {focus:document.activeElement.id, scrollTop:layout.scrollTop, scrollHeight:layout.scrollHeight,
+          anchor:anchor.dataset.post, anchorY:box(anchor).y, transcript:box(layout), composer:box(document.querySelector('.composer')),
+          documentHeight:document.documentElement.scrollHeight, pageScroll:window.scrollY, controls};
+      });
+      await unreadVisit();
+      await browse();
+      await badge.waitFor();
+      assert.match(await field.ariaSnapshot(), /Trail guide Unread/);
+      assert.equal(await page.locator('#thread-signs [data-unread]').isVisible(), false);
+      await shot('unread-list');
+      await field.press('Enter');
+      assert.equal(await active(), 'title');
+      assert.equal(await firstUnread(), 'return-reply');
+      await page.locator('#message').focus();
+      await shot('unread-return');
+      await badge.waitFor({state:'hidden'});
+      await divider.waitFor({state:'hidden'});
+      await unreadVisit();
+      await browse();
+      assert.doesNotMatch(await field.ariaSnapshot(), /Unread/);
+      await field.press('Enter');
+      assert.equal(await divider.count(), 0);
+
+      await page.locator('.timeline').evaluate(el => { el.scrollTop = 42; });
+      await button('Queue demo arrivals').click();
+      await page.locator('#message').focus();
+      const before = await geometry();
+      assert.ok(before.scrollHeight - before.transcript.height - before.scrollTop > 100);
+      await shot('unread-before-arrivals');
+      await badge.waitFor();
+      const after = await geometry();
+      assert.ok(after.scrollHeight > before.scrollHeight);
+      assert.deepEqual({...after, scrollHeight:before.scrollHeight}, before);
+      assert.equal(after.focus, 'message');
+      assert.equal(after.documentHeight, height);
+      for (const [id, rect] of Object.entries(after.controls)) {
+        assert.ok(rect.width >= 44 && rect.height >= 44);
+        assert.ok(rect.x >= 0 && rect.y >= 0 && rect.x + rect.width <= width && rect.y + rect.height <= height);
+        assert.equal(rect.hit, id);
+      }
+      assert.equal(await firstUnread(), 'batch-human');
+      assert.equal(await page.locator('[data-post="batch-reply"]').count(), 1);
+      assert.equal(await page.locator('[data-post="batch-prejoin"],[data-post="batch-worker"]').count(), 0);
+      assert.equal(await page.locator('#unread-announcement').textContent(), 'New activity in Trail guide.');
+      await shot('unread-arrivals');
+      await page.keyboard.press('Tab');
+      assert.equal(await active(), 'send');
+      await page.keyboard.press('Shift+Tab');
+      await page.keyboard.press('Shift+Tab');
+      assert.equal(await active(), 'attach');
+      await shot('unread-arrivals-attach');
+      await unreadVisit();
+      assert.equal(await page.locator('#unread-announcement').textContent(), '');
+      await browse();
+      assert.match(await field.ariaSnapshot(), /Trail guide Unread/);
+      await field.press('Enter');
+      assert.equal(await firstUnread(), 'batch-human');
+      await divider.waitFor({state:'hidden'});
+      await badge.waitFor({state:'hidden'});
+      await page.locator('#message').fill('My own follow-up');
+      await page.locator('#message').press('Enter');
+      assert.equal(await page.getByLabel('Transcript').getByText('My own follow-up', {exact:true}).count(), 1);
+      assert.equal(await badge.isVisible(), false);
+      assert.equal(await divider.count(), 0);
+      await button('Chat options').click();
+      await button('Delete thread…').click();
+      await button('Delete thread').click();
+      await visit('case=unread&thread=field&activity=field');
+      assert.equal(await page.locator('#title').textContent(), 'Thread unavailable');
+      assert.equal(await field.count(), 0);
+      assert.equal(await badge.isVisible(), false);
+      assert.equal(await divider.count(), 0);
+      assert.equal(await page.locator('#unread-announcement').textContent(), '');
+      assert.equal(await page.locator('#notice').isVisible(), false);
+      checks.push('Accessible Chat and row unread indicators, keyboard return, named divider before first eligible unread; focus, visible anchor and scroll preserved on simultaneous arrivals; Attach/Send reachable; read and unread survive reload, own sends never count, hidden entries and personally deleted thread stay quiet');
+      results.push({viewport,dimensions,unreadArrivals:{before,after},checks});
       await page.close();
     }
     assert.deepEqual(failures, []);
