@@ -1,3 +1,4 @@
+using System.Data;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Npgsql;
@@ -225,15 +226,20 @@ internal sealed partial class ChatApi(NpgsqlDataSource database)
     private static async Task<object> DetailAsync(NpgsqlConnection conn, Guid company, Guid thread, Identity identity,
         string before, CancellationToken ct)
     {
-        var chat = await RequireMemberAsync(conn, null, company, thread, identity, false, ct);
+        await using var tx = await conn.BeginTransactionAsync(IsolationLevel.RepeatableRead, ct);
+        var chat = await RequireMemberAsync(conn, tx, company, thread, identity, false, ct);
         var olderThan = before.Length == 0 ? (Guid?)null : Id(before, "Message cursor");
-        var rows = await ReadPostsAsync(conn, null, thread, olderThan, ct, identity.Id);
+        var rows = await ReadPostsAsync(conn, tx, thread, olderThan, ct, identity.Id);
+        var posts = rows.Take(PageSize).Reverse().ToArray();
         return new
         {
             chat,
-            posts = rows.Take(PageSize).Reverse().ToArray(),
+            posts,
+            replySnapshots = await ChatReplies.SnapshotsAsync(conn, tx, thread, identity.Id,
+                posts.Where(post => post.TextValue("kind") == "human").Select(post => post.GuidValue("id")).ToArray(),
+                olderThan is null, ct),
             older = rows.Count > PageSize ? rows[PageSize - 1]["id"] : null,
-            members = await ManyAsync(conn, null, $"""
+            members = await ManyAsync(conn, tx, $"""
                 SELECT m.kind,m.participant AS id,
                   CASE WHEN m.participant='operator' THEN 'Operator' ELSE COALESCE(p.name,a.name,'Former participant') END AS name,
                   (r.id IS NOT NULL) AS can_reply,
@@ -243,7 +249,7 @@ internal sealed partial class ChatApi(NpgsqlDataSource database)
                 LEFT JOIN agent_chat_routes cr ON cr.id=a.id LEFT JOIN runners r ON cr.runner_id=r.id AND r.revoked_at IS NULL
                 WHERE m.thread_id=$1 ORDER BY m.kind DESC,name
                 """, [thread], ct),
-            replies = await ManyAsync(conn, null, """
+            replies = await ManyAsync(conn, tx, """
                 SELECT DISTINCT ON (t.agent_id) a.name,t.status,
                   CASE WHEN t.status='failed' THEN 'The reply could not be completed.' END AS error
                 FROM conversation_turns t JOIN agents a ON a.id=t.agent_id

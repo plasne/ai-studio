@@ -746,7 +746,7 @@ function chatState() {
   return { list: null, selected: '', thread: null, pane: 'history', historyScroll: 0, focusHeading: false,
     query: '', listUpdated: null, listFailed: false, listPending: false,
     mention: null, older: [], cursor: null, error: '', detailRequest: null, historyRestore: null,
-    earlierRequest: null, earlierFailed: false, newPosts: 0, hideEpoch: 0 };
+    earlierRequest: null, earlierFailed: false, newPosts: 0, hideEpoch: 0, olderReplies: new Map(), reconnecting: false };
 }
 
 function chatDraftKey(scope, thread) {
@@ -993,10 +993,10 @@ function chatIsCurrent(chat) {
   return state.chats === chat && ['inbox', 'chat'].includes(state.view);
 }
 
-async function refreshChats() {
+async function refreshChats(detailOnly = false) {
   const chat = state.chats;
   const request = chatRequester();
-  await Promise.all([refreshChatList(chat, request), refreshChatDetail(chat, request)]);
+  await Promise.all([detailOnly ? null : refreshChatList(chat, request), refreshChatDetail(chat, request)]);
 }
 
 async function refreshChatList(chat, request) {
@@ -1036,7 +1036,12 @@ async function refreshChatDetail(chat, request) {
     if (opening || !chat.thread.posts.length) chat.cursor = thread.older;
     else await mergeChatUpdates(chat, thread, request, current);
     if (!current()) return;
+    for (const reply of thread.replySnapshots ?? []) {
+      const known = chat.olderReplies.get(reply.turnId);
+      if (known && known.sequence <= reply.sequence) chat.olderReplies.set(reply.turnId, reply);
+    }
     chat.thread = thread;
+    chat.reconnecting = false;
     chat.error = '';
     const scope = currentChatDraftScope();
     const key = chatDraftKey(scope, selected);
@@ -1063,6 +1068,7 @@ async function refreshChatDetail(chat, request) {
     if (error.status === 404) {
       Object.assign(chat, { thread: null, older: [], cursor: null, historyRestore: null, earlierRequest: null });
     }
+    chat.reconnecting = Boolean(chat.thread);
     chat.error = error.status === 404 ? 'This chat is unavailable.' : 'Try again to get the latest messages.';
   } finally {
     if (current()) {
@@ -1108,7 +1114,7 @@ function selectChat(id, focusComposer = false) {
   if (chat.selected !== id) {
     saveChatReadingPosition($('.chat-timeline'));
     Object.assign(chat, { selected: id, thread: null, older: [], cursor: null, mention: null, error: '',
-      detailRequest: null, earlierRequest: null, earlierFailed: false, historyRestore: null, positionNotice: '', newPosts: 0 });
+      detailRequest: null, earlierRequest: null, earlierFailed: false, historyRestore: null, positionNotice: '', newPosts: 0, olderReplies: new Map(), reconnecting: false });
     announceChatSend('');
   } else if (chat.pane === 'history' && chat.thread && !chat.historyRestore?.pending) {
     restoreChatReadingPosition(chat, id, chatRequester());
@@ -1333,6 +1339,45 @@ function renderGuestChats() {
   </form>`;
 }
 
+const activeChatReply = reply => ['queued', 'working', 'responding'].includes(reply.state);
+
+function visibleChatReplies(chat) {
+  return [...new Map([...chat.olderReplies.values(), ...(chat.thread?.replySnapshots ?? [])]
+    .map(reply => [reply.turnId, reply])).values()];
+}
+
+function renderChatReplies(chat) {
+  if (!chat.thread.replySnapshots) {
+    return chat.thread.replies.some(reply => reply.status !== 'succeeded')
+      ? '<p class="subtext" role="status">Waiting for updates</p>' : '';
+  }
+  const status = {
+    queued: 'Queued', working: 'Working', responding: 'Responding',
+    failed: 'Reply failed', canceled: 'Canceled', no_reply: 'No reply',
+  };
+  return visibleChatReplies(chat).filter(reply => reply.state !== 'completed').map(reply => `
+    <article class="chat-post" aria-live="off" data-chat-reply="${escape(reply.turnId)}" data-reply-attempt="${reply.attempt}">
+      <div class="chat-post-meta"><strong>${escape(reply.agentName)}</strong>
+        <span class="subtext" role="status">${chat.reconnecting && activeChatReply(reply) ? 'Interrupted · Reconnecting' : escape(status[reply.state])}</span>
+      </div>
+      ${reply.partialText && reply.state !== 'no_reply' ? `<p>${escape(reply.partialText)}</p>` : ''}
+      ${reply.canCancel && !chat.reconnecting ? button('Stop reply', 'chat-cancel-reply', reply.turnId) : ''}
+      ${reply.canRetry && !chat.reconnecting ? button('Retry reply', 'chat-retry-reply', reply.turnId) : ''}
+    </article>`).join('');
+}
+
+async function controlChatReply(turnId, action) {
+  const chat = state.chats;
+  const selected = chat.selected;
+  const reply = visibleChatReplies(chat).find(item => item.turnId === turnId);
+  if (!reply) return;
+  try {
+    await chatRequest(`/${selected}/replies/${turnId}/${action}`, { attempt: reply.attempt });
+  } finally {
+    if (state.chats === chat && chat.selected === selected) await refreshChats(true);
+  }
+}
+
 function renderInbox() {
   const chat = state.chats;
   const list = chat.list;
@@ -1408,8 +1453,7 @@ function renderChatThread(chat, list, thread) {
     ${pending ? `<article class="chat-post">
       <div class="chat-post-meta"><strong>You</strong><span>Sending…</span></div><p>${escape(draft.operation.body)}</p>
     </article>` : posts.length ? '' : '<p class="subtext">No messages yet</p>'}
-    ${thread.replies.filter(reply => reply.status !== 'succeeded').map(reply =>
-      `<p class="subtext chat-activity">${escape(reply.name)} · ${escape(labels[reply.status] ?? reply.status)}</p>`).join('')}
+    ${renderChatReplies(chat)}
     </div>
     <form id="chat-composer" class="chat-composer" aria-label="Compose a message">
       <textarea id="chat-draft" name="body" rows="1" maxlength="20000" aria-label="Message" placeholder="Write a message or @mention someone">\n${escape(draft.body)}</textarea>
@@ -1441,7 +1485,7 @@ function renderChatThread(chat, list, thread) {
 
 function renderChatPost(post, identity, threadId) {
   const mine = post.kind === 'human' && post.author === identity;
-  return `<article class="chat-post" data-post-id="${escape(post.id)}">
+  return `<article class="chat-post" data-chat-post="${escape(post.id)}" data-post-id="${escape(post.id)}">
     <div class="chat-post-meta"><strong>${escape(mine ? 'You' : post.authorName)}</strong>
     ${mine ? '<span>Sent</span>' : post.kind === 'agent' ? '<span>Agent</span>' : ''}${chatTime(post.createdAt)}</div>
     ${post.body ? `<p>${escape(post.body)}</p>` : ''}
@@ -3173,6 +3217,8 @@ const actions = {
   'chat-edit-revision': index => changeSavedChatRevision(Number(index), true),
   'chat-discard-revision': index => changeSavedChatRevision(Number(index), false),
   'chat-hide': hideChat,
+  'chat-cancel-reply': id => controlChatReply(id, 'cancel'),
+  'chat-retry-reply': id => controlChatReply(id, 'retry'),
   'chat-mention': (id) => {
     const chat = state.chats;
     const member = chat.thread?.members.find(person => person.id === id);
@@ -3199,6 +3245,10 @@ const actions = {
       if (!current()) return;
       const position = chatReadingPosition($('#chat-timeline'), true);
       chat.older = [...page.posts, ...chat.older];
+    for (const reply of page.replySnapshots ?? []) {
+        const known = chat.olderReplies.get(reply.turnId);
+        if (!known || known.sequence <= reply.sequence) chat.olderReplies.set(reply.turnId, reply);
+      }
       chat.cursor = page.older;
       chat.earlierFailed = false;
       chat.historyRestore = { thread: selected, position, pending: false };
@@ -3518,6 +3568,11 @@ dialog.addEventListener('close', () => {
 });
 window.addEventListener('popstate', () => selectView(viewForHash()));
 window.setInterval(() => { if (!document.hidden && (!state.authRequired || ['approvals', 'chat'].includes(state.view))) refresh(); }, 2_500);
-document.addEventListener('visibilitychange', () => { if (!document.hidden && (!state.authRequired || state.view === 'approvals')) refresh(); });
+window.setInterval(() => {
+  const chat = state.chats;
+  if (!document.hidden && ['inbox', 'chat'].includes(state.view) && chat.selected &&
+      (chat.reconnecting || visibleChatReplies(chat).some(activeChatReply))) refreshChats(true);
+}, 600);
+document.addEventListener('visibilitychange', () => { if (!document.hidden && (!state.authRequired || ['approvals', 'chat'].includes(state.view))) refresh(); });
 if (location.hash === '#context') history.replaceState(null, '', '#organization');
 refresh();

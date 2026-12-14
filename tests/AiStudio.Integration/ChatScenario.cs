@@ -141,6 +141,7 @@ internal static class ChatScenario
         {
             await VerifyBackgroundToolsAsync();
             await VerifyReplyStreamingAsync();
+            await VerifyOlderRetryAsync();
         }
         await VerifyPersonalHideAsync();
         Console.WriteLine("PASS: group chat membership, agent tools, wake and mention routing, and durable history.");
@@ -321,6 +322,55 @@ internal static class ChatScenario
 
             async Task<bool> ListedAsync(string token) =>
                 (await peer.CallAsync(chats, token: token)).Records("threads").Any(item => item.Id() == target);
+        }
+
+        async Task VerifyOlderRetryAsync()
+        {
+            var thread = (await peer.CallAsync(chats, new { title = "Older retries", agents = new[] { agents[2] } })).Id();
+            var path = $"{chats}/{thread:D}";
+            var canceledPrompt = (await peer.CallAsync(path, new { body = "An older canceled reply." })).Id();
+            var canceledTurn = await ClaimAsync();
+            var completedPrompt = (await peer.CallAsync(path, new { body = "An older failed reply." })).Id();
+            var cancel = $"{path}/replies/{canceledTurn.Id():D}";
+            await peer.CallAsync(cancel + "/cancel", new { attempt = 1 });
+            var completedTurn = await ClaimAsync();
+            var complete = $"{path}/replies/{completedTurn.Id():D}";
+            await FinishReplyAsync(completedTurn, "failed", null);
+            for (var index = 0; index < 51; index++)
+            {
+                await peer.CallAsync(path, new { body = $"Newer request {index}" });
+                await FinishAsync(await ClaimAsync(), "NO_REPLY");
+            }
+            Check(!(await peer.CallAsync(path + "/replies")).Records("replies")
+                .Any(reply => reply.Id("turnId") == canceledTurn.Id() || reply.Id("turnId") == completedTurn.Id()),
+                "Original terminal attempts are outside the discovery window.");
+            var latest = await peer.CallAsync(path);
+            var earlier = await peer.CallAsync(path + "?before=" + latest.Text("older"));
+            Check(earlier.Records("replySnapshots").Single(reply => reply.Id("promptPostId") == canceledPrompt)
+                .GetProperty("canRetry").GetBoolean(), "Opening earlier history retrieves the reply state for that page.");
+
+            await peer.CallAsync(cancel + "/retry", new { attempt = 1 });
+            var retryCancel = await ClaimAsync();
+            await PublishAsync(retryCancel, 1, "Keep this interrupted partial");
+            var prior = (await peer.CallAsync(cancel + "/events")).GetProperty("snapshot").GetProperty("sequence").GetInt32();
+            // The browser does not read again until after both retry attempts have reached a terminal state.
+            await peer.CallAsync(cancel + "/cancel", new { attempt = 2 });
+            await peer.CallAsync(complete + "/retry", new { attempt = 1 });
+            await FinishAsync(await ClaimAsync(), "Recovered older answer.");
+
+            var recovered = await peer.CallAsync(path);
+            var interrupted = recovered.Records("replySnapshots").Single(item => item.Id("turnId") == canceledTurn.Id());
+            var finished = recovered.Records("replySnapshots").Single(item => item.Id("turnId") == completedTurn.Id());
+            Check(interrupted.GetProperty("attempt").GetInt32() == 2 && interrupted.Text("state") == "canceled" &&
+                interrupted.Text("partialText") == "Keep this interrupted partial" && interrupted.GetProperty("canRetry").GetBoolean(),
+                "Reloading after an offline older retry cancellation recovers the retained partial and Retry control.");
+            Check(finished.GetProperty("attempt").GetInt32() == 2 && finished.Text("state") == "completed" &&
+                recovered.Records("posts").Count(post => post.Id() == finished.Id("finalPostId")) == 1,
+                "Reloading after an offline older retry completion recovers one canonical post.");
+            Check((await peer.CallAsync(cancel + $"/events?after={prior}")).Records("events").Single().Text("state") == "canceled" &&
+                (await peer.CallAsync(path + $"/replies?promptPostId={completedPrompt:D}")).Records("replies").Single().GetRawText() == finished.GetRawText(),
+                "Turn replay and targeted prompt lookup return the same terminal retry state as the transcript.");
+            Console.WriteLine("PASS: old retries beyond 50 terminal turns recover canceled and completed attempts after reload.");
         }
 
         async Task VerifyBackgroundToolsAsync()

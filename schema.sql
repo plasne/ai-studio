@@ -457,6 +457,7 @@ ALTER TABLE conversation_turns ADD COLUMN IF NOT EXISTS reply_revision integer;
 ALTER TABLE conversation_turns ADD COLUMN IF NOT EXISTS reply_partial text;
 ALTER TABLE conversation_turns ADD COLUMN IF NOT EXISTS reply_events jsonb;
 ALTER TABLE conversation_turns ADD COLUMN IF NOT EXISTS reply_failure text;
+ALTER TABLE conversation_turns ADD COLUMN IF NOT EXISTS reply_finished_at timestamptz;
 ALTER TABLE conversation_turns ADD COLUMN IF NOT EXISTS reply_retry_blocked boolean;
 ALTER TABLE conversation_turns ADD COLUMN IF NOT EXISTS final_chat_post_id uuid REFERENCES chat_posts;
 CREATE INDEX IF NOT EXISTS conversation_thread_replies ON conversation_turns(chat_thread_id,created_at DESC,id)
@@ -484,6 +485,9 @@ BEGIN
     RETURN NEW;
   END IF;
 
+  IF NEW.status IS DISTINCT FROM OLD.status THEN
+    NEW.reply_finished_at := CASE WHEN NEW.status IN ('succeeded','failed','canceled') THEN now() END;
+  END IF;
   NEW.reply_sequence := COALESCE(OLD.reply_sequence,0)+1;
   IF previous_text <> next_text THEN
     IF starts_with(next_text,previous_text) AND OLD.reply_attempt IS NOT DISTINCT FROM NEW.reply_attempt THEN
