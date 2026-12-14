@@ -234,7 +234,7 @@ async function verify() {
     await guest.goto(origin + '/#chat');
     await guest.getByRole('heading', { name: 'No chats yet' }).waitFor();
     await guest.getByRole('button', { name: 'New chat', exact: true }).press('Enter');
-    await guest.getByRole('dialog').waitFor();
+    await guest.getByRole('heading', { name: 'New chat', exact: true }).waitFor();
     assert.deepEqual(jsErrors, []);
     console.log('PASS 390px keyboard Back restores search and originating row, 320px reflow, empty guest New chat and no page errors');
 

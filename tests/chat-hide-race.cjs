@@ -107,6 +107,8 @@ async function verifyHide(repo, browser) {
       await post(other, newer).waitFor();
       assert.equal(await otherDraft.inputValue(), 'An independent draft from Sam');
 
+      const back = actor.getByRole('button', { name: '‹ Chats' });
+      if (await back.isVisible()) await back.click();
       await call(path, { body: restored }, sam.token);
       await row(actor).click();
       for (const page of [actor, other]) {

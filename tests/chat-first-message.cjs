@@ -94,6 +94,7 @@ const call = async (path, body, token, method = body ? 'POST' : 'GET') => {
         assert.ok(response.ok());
         return route.abort();
       });
+      await page.getByRole('button', { name: 'Send', exact: true }).click({ trial: true });
       await message.press('Enter');
       await page.getByRole('alert').filter({ hasText: 'Fixture rejection.' }).waitFor();
       assert.equal(await message.inputValue(), 'One first message');
