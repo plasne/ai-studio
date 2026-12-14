@@ -59,12 +59,17 @@ internal static class ChatScenario
             "Invited people see their group chat.");
         Check(!(await peer.CallAsync(chats, token: outsider)).Records("threads").Any(), "Other people see no group chat.");
         await peer.CallAsync(group, expected: HttpStatusCode.NotFound, token: outsider);
-        await peer.CallAsync(group, new { body = "@Reviewer Can you review this plan?" }, token: guestToken);
+        var request = (await peer.CallAsync(group, new { body = "@Reviewer Can you review this plan?" }, token: guestToken)).Id();
+        await peer.CallAsync(group + "/hide", new { lastSeen = request }, token: guestToken);
+        Check(!(await peer.CallAsync(chats, token: guestToken)).Records("threads").Any(),
+            "A hide is visible to a fresh list request from the same account.");
         var reviewer = await ClaimAsync();
         Check(reviewer.GetProperty("agent").Id() == agents[1] && reviewer.GetProperty("replyRequested").GetBoolean() &&
             reviewer.Records("messages").Single().Text("fromName") == "Alex", "@mentions wake the named agent with the group history.");
         Check((await ClaimAsync()).ValueKind == JsonValueKind.Null, "Other agents sleep when a post is addressed.");
         await FinishAsync(reviewer, "Here are the review notes.");
+        Check((await peer.CallAsync(chats, token: guestToken)).Records("threads").Single().Id() == thread,
+            "A reply from an agent restores the same chat, even when the request was already queued before hiding.");
         var readers = new HashSet<Guid>();
         for (var index = 0; index < 2; index++)
         {
@@ -132,7 +137,67 @@ internal static class ChatScenario
         Check((await peer.CallAsync($"{chats}/{direct:D}")).Records("posts").Count() == 3,
             "An agent can choose to pass even when a reply was requested.");
         if (verifyBackgroundTools) await VerifyBackgroundToolsAsync();
+        await VerifyPersonalHideAsync();
         Console.WriteLine("PASS: group chat membership, agent tools, wake and mention routing, and durable history.");
+
+        async Task VerifyPersonalHideAsync()
+        {
+            var other = await peer.CallAsync(chats + "/people", new { name = "Sam" });
+            var otherToken = other.Text("token");
+            var otherPerson = other.GetProperty("person").Id();
+            var target = (await peer.CallAsync(chats, new { title = "Duplicate title", people = new[] { person, otherPerson } })).Id();
+            var path = $"{chats}/{target:D}";
+            var duplicate = (await peer.CallAsync(chats, new { title = "Duplicate title", people = new[] { person } })).Id();
+            var unrelated = (await peer.CallAsync($"{chats}/{duplicate:D}", new { body = "Different chat" })).Id();
+            var first = (await peer.CallAsync(path, new { body = "Keep this history" }, token: otherToken)).Id();
+
+            await peer.CallAsync(path + "/hide", new { lastSeen = first }, token: outsider, expected: HttpStatusCode.NotFound);
+            await peer.CallAsync(path + "/hide", new { lastSeen = unrelated }, token: guestToken, expected: HttpStatusCode.BadRequest);
+            Check(await ListedAsync(guestToken), "A rejected request leaves the chat visible.");
+
+            var hidden = await peer.CallAsync(path + "/hide", new { lastSeen = first }, token: guestToken);
+            Check(!hidden.GetProperty("visible").GetBoolean() && hidden.Id("hiddenThrough") == first &&
+                !await ListedAsync(guestToken) && await ListedAsync(otherToken),
+                "Hiding changes only the acting member's new list requests.");
+            var guestList = await peer.CallAsync(chats, token: guestToken);
+            var otherList = await peer.CallAsync(chats, token: otherToken);
+            Check(guestList.Records("threads").Any(item => item.Id() == duplicate) &&
+                guestList.GetProperty("hiddenThrough").Id(target.ToString()) == first &&
+                !otherList.GetProperty("hiddenThrough").TryGetProperty(target.ToString(), out _),
+                "Visibility and cursor invalidation are scoped to the target chat and authenticated account.");
+            Check((await peer.CallAsync(path, token: otherToken)).Records("posts").Single().Id() == first,
+                "The other participant retains the same shared history.");
+            await peer.CallAsync(path, new { body = "An existing session is still allowed to send" }, token: guestToken);
+            Check(!await ListedAsync(guestToken), "A post from the acting account does not restore its list entry.");
+
+            var restore = (await peer.CallAsync(path, new { body = "New activity from another member" }, token: otherToken)).Id();
+            var retry = await peer.CallAsync(path + "/hide", new { lastSeen = first }, token: guestToken);
+            Check(retry.GetProperty("visible").GetBoolean() && await ListedAsync(guestToken) &&
+                (await peer.CallAsync(path, token: guestToken)).Records("posts").Select(post => post.Id()).Contains(first),
+                "A newer post restores the same chat with its history, including on retry with the captured cursor.");
+            var newer = (await peer.CallAsync(path, new { body = "Posted while confirmation was open" }, token: otherToken)).Id();
+            var racedHide = await peer.CallAsync(path + "/hide", new { lastSeen = restore }, token: guestToken);
+            var racedList = await peer.CallAsync(chats, token: guestToken);
+            Check(racedHide.GetProperty("visible").GetBoolean() && racedHide.Id("hiddenThrough") == first &&
+                racedList.GetProperty("hiddenThrough").Id(target.ToString()) == first,
+                "A newer post defeats an attempted hide without advancing the previous draft invalidation cursor.");
+
+            await peer.CallAsync(path + "/hide", new { lastSeen = newer }, token: guestToken);
+            var stale = await peer.CallAsync(path + "/hide", new { lastSeen = first }, token: guestToken);
+            Check(!stale.GetProperty("visible").GetBoolean() && stale.Id("hiddenThrough") == newer,
+                "An older retry cannot move a newer hide cursor backwards.");
+
+            var empty = (await peer.CallAsync(chats, new { title = "Empty chat", people = new[] { person } })).Id();
+            var emptyHide = await peer.CallAsync($"{chats}/{empty:D}/hide", new { lastSeen = (Guid?)null }, token: guestToken);
+            Check(!emptyHide.GetProperty("visible").GetBoolean(), "A chat with no posts can be hidden.");
+            await peer.CallAsync($"{chats}/{empty:D}", new { body = "First activity" });
+            var raced = await peer.CallAsync($"{chats}/{empty:D}/hide", new { lastSeen = (Guid?)null }, token: guestToken);
+            Check(raced.GetProperty("visible").GetBoolean(), "A first post from another member wins against an empty cursor.");
+            Console.WriteLine("PASS: personal hide membership, isolation, durable list state, restoration, and retries.");
+
+            async Task<bool> ListedAsync(string token) =>
+                (await peer.CallAsync(chats, token: token)).Records("threads").Any(item => item.Id() == target);
+        }
 
         async Task VerifyBackgroundToolsAsync()
         {

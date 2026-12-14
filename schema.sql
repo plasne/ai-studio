@@ -361,6 +361,8 @@ CREATE TABLE IF NOT EXISTS chat_members (
   UNIQUE(thread_id,kind,participant)
 );
 CREATE INDEX IF NOT EXISTS chat_member_lookup ON chat_members(kind,participant,thread_id);
+ALTER TABLE chat_members ADD COLUMN IF NOT EXISTS hidden_through_at timestamptz;
+ALTER TABLE chat_members ADD COLUMN IF NOT EXISTS hidden_through_post uuid;
 CREATE TABLE IF NOT EXISTS chat_posts (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   thread_id uuid NOT NULL REFERENCES chat_threads,
@@ -373,6 +375,17 @@ CREATE TABLE IF NOT EXISTS chat_posts (
 CREATE INDEX IF NOT EXISTS chat_post_history ON chat_posts(thread_id,created_at DESC,id DESC);
 ALTER TABLE chat_posts ADD COLUMN IF NOT EXISTS wake_agents uuid[] NOT NULL DEFAULT '{}';
 ALTER TABLE chat_posts ADD COLUMN IF NOT EXISTS reply_agents uuid[] NOT NULL DEFAULT '{}';
+
+CREATE TABLE IF NOT EXISTS chat_post_receipts (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  company_id uuid NOT NULL REFERENCES companies,
+  actor text NOT NULL,
+  operation_id uuid NOT NULL,
+  fingerprint text NOT NULL,
+  thread_id uuid NOT NULL REFERENCES chat_threads,
+  post_id uuid NOT NULL UNIQUE REFERENCES chat_posts,
+  UNIQUE(company_id,actor,operation_id)
+);
 
 ALTER TABLE conversation_turns ADD COLUMN IF NOT EXISTS chat_thread_id uuid REFERENCES chat_threads;
 ALTER TABLE conversation_turns ADD COLUMN IF NOT EXISTS chat_post_id uuid REFERENCES chat_posts;
