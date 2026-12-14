@@ -67,16 +67,22 @@ public static class RelayWorker
                     usage = Volatile.Read(ref providerUsage).GetValueOrDefault(p)
                         ?? (p.Harness == "claude" ? ModelRouting.ObservedClaudeUsage(p) : null)
                 })
-                    .Concat(config.RoutingProfiles.Values.Select(p => (object)new
+                    .Concat(config.RoutingProfiles.Values.Select(p =>
                     {
-                        p.Id, harness = "routing", account = p.Name, p.Security, p.DefaultEffort,
-                        nativeChatImages = p.Entries.Any(e => config.Profiles[e.AccountId].NativeChatImages),
-                        supportsConversation = p.Entries.Any(e => ConversationHarness.Supports(config.Profiles[e.AccountId].Harness)),
-                        choices = p.Entries.Select(e => new
+                        var mode = ModelRouting.ConversationReplyMode(config, p);
+                        return (object)new
                         {
-                            e.Model, e.AccountId, account = config.Profiles[e.AccountId].Account,
-                            harness = config.Profiles[e.AccountId].Harness, e.Effort, e.ReservePercent
-                        })
+                            p.Id, harness = "routing", account = p.Name, p.Security, p.DefaultEffort,
+                            chatReplyMode = mode,
+                            nativeChatImages = mode != "unsupported" && p.Entries.Select(e => config.Profiles[e.AccountId])
+                                .Any(account => account.NativeChatImages && ConversationHarness.ReplyMode(account) == mode),
+                            supportsConversation = mode != "unsupported",
+                            choices = p.Entries.Select(e => new
+                            {
+                                e.Model, e.AccountId, account = config.Profiles[e.AccountId].Account,
+                                harness = config.Profiles[e.AccountId].Harness, e.Effort, e.ReservePercent
+                            })
+                        };
                     })),
                 repositories = config.Repositories.Keys,
             }, cancellationToken);

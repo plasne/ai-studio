@@ -1522,6 +1522,8 @@ function renderChatThread(chat, list, thread) {
           ${agents.map((member, index) =>
             `<label><input id="chat-ask-${index}" type="checkbox" name="askAgents" value="${escape(member.id)}"${draft.asks.includes(member.id) ? ' checked' : ''}${member.canReply ? '' : ' disabled'}>
             ${escape(member.name)}${member.canReply ? '' : ' (no profile)'}</label>`).join('')}</fieldset>` : ''}
+        ${agents.filter(agent => agent.chatReplyMode === 'final_only').map(agent =>
+          `<p class="subtext">${escape(agent.name)} shows replies only after completion.</p>`).join('')}
         <button id="chat-discard-draft" class="button" type="button" data-action="chat-discard-draft"${hasChatDraft(draft) && !draft.operation ? '' : ' disabled'}>Discard draft</button>
         <button id="chat-send" class="button button--primary" type="submit"${delivery || (!draft.operation && !draft.body.trim()) ? ' disabled' : ''}>
           ${delivery === 'checking' ? 'Checking delivery…' : delivery === 'sending' ? 'Sending…'

@@ -108,8 +108,14 @@ dotnet run --project deploy/GatewaySmoke/GatewaySmoke.csproj
 
 The integration tests use isolated PostgreSQL schemas and demo accounts. Follow the C# test runner startup output for database settings. The gateway smoke runs entirely locally without Azure resources.
 
+### Chat reply transport
+
+Normal Chat routes use restricted Codex app-server or Claude Code with public reply streaming. Codex app-server needs an absolute file-backed login (the runner must be able to link the credential file), an explicitly configured `CODEX_API_KEY` or a managed `CODEX_ACCESS_TOKEN`. Keyring-only and wrapper-only logins without one of those credentials, and file-backed Windows logins without symlink permission, are unavailable on normal Codex Chat routes. Execution routes keep their configured account settings.
+
+For a deliberately completion-only Codex Chat route, set `"chatCompletionOnly": true` on the Codex account in the runner’s local profile JSON and select a route without incremental Chat accounts. Both Chat composers identify that agent’s completion-only replies before Send. A route with an incremental account uses only incremental accounts for Chat, including when applying capacity reserves or image requirements.
+
 ### Chat images
 
-A Codex relay profile can receive up to four PNG, JPEG, or WebP images of 10 MB each when its local configuration opts in with `"nativeChatImages": true` and the installed Codex CLI supports native image input through `codex exec --image`. Set this on the existing profile entry in the relay's local JSON configuration. The relay advertises the capability on its next heartbeat. Only agents requested to reply receive image input. Claude Code and Local demo profiles can receive text requests.
+A Codex relay profile can receive up to four PNG, JPEG, or WebP images of 10 MB each when its local configuration opts in with `"nativeChatImages": true` and the installed Codex CLI supports native image input. Set this on the existing profile entry in the relay's local JSON configuration. The relay advertises the capability on its next heartbeat. Only agents requested to reply receive image input. Claude Code and Local demo profiles can receive text requests.
 
 To exercise attachment delivery against a local PostgreSQL database, build `Studio/Studio.csproj` and run `dotnet run --project tests/AiStudio.Integration -- --chats-only`. With Playwright and Chromium installed, set `STUDIO_TEST_IMAGE_BROWSER=1` to cover both composer entry points. Set `STUDIO_TEST_LIVE_CODEX=1` as well to run the synthetic image batch through an authenticated local Codex CLI. The live scenario submits generated color swatches. Run the integration suite without `--chats-only` for gateway handoff coverage.

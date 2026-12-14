@@ -1283,7 +1283,9 @@ internal sealed class Peer : IAsyncDisposable
                 new { id = "demo", harness = "demo", account = "Demo" },
                 new { id = "claude-chat", harness = "claude", account = "Claude fixture", command = claude },
                 new { id = "claude-denied", harness = "claude", account = "Claude denied", command = denied },
-                new { id = "codex-final-only", harness = "codex", account = "Codex final-only", command = finalOnly,
+                new { id = "codex-final-only", harness = "codex", account = "Codex final-only", command = finalOnly, chatCompletionOnly = true,
+                    env = new Dictionary<string, string> { ["CODEX_HOME"] = Path.Combine(_fixtures, "empty-codex-home") } },
+                new { id = "codex-no-chat", harness = "codex", account = "Codex without isolated credentials", command = finalOnly,
                     env = new Dictionary<string, string> { ["CODEX_HOME"] = Path.Combine(_fixtures, "empty-codex-home") } },
                 new { id = "codex-key-chat", harness = "codex", account = "Codex key fixture", command = codexKey,
                     env = new Dictionary<string, string>
@@ -1300,7 +1302,12 @@ internal sealed class Peer : IAsyncDisposable
                 new { id = "fixture-codex-final", name = "Completed answer fixture", security = "restricted",
                     entries = new[] { new { accountId = "codex-final-only", model = "fixture-codex", reservePercent = 0 } } },
                 new { id = "fixture-codex-key", name = "Codex API key Chat fixture", security = "restricted",
-                    entries = new[] { new { accountId = "codex-key-chat", model = "fixture-codex", reservePercent = 0 } } },
+                    entries = new[]
+                    {
+                        new { accountId = "codex-no-chat", model = "fixture-codex", reservePercent = 0 },
+                        new { accountId = "codex-final-only", model = "fixture-codex", reservePercent = 0 },
+                        new { accountId = "codex-key-chat", model = "fixture-codex", reservePercent = 0 }
+                    } },
                 new { id = "fixture-claude-fallback", name = "Claude fallback fixture", security = "restricted",
                     entries = new[]
                     {

@@ -278,7 +278,8 @@ internal static class ChatScenario
                 "Claude stream JSON publishes only public assistant text and uses the final result for the transcript.");
             var modes = liveRunner.Records("profiles").ToDictionary(item => item.Text("id"), item => item.Text("chatReplyMode"));
             Check(modes["claude-chat"] == "incremental" && modes["codex-key-chat"] == "incremental" &&
-                modes["codex-final-only"] == "final_only" &&
+                modes["codex-final-only"] == "final_only" && modes["fixture-codex-final"] == "final_only" &&
+                modes["codex-no-chat"] == "unsupported" && modes["fixture-codex-key"] == "incremental" &&
                 modes["copilot"] == "unsupported", "Runner heartbeat distinguishes incremental, final-only and unavailable Chat replies.");
             var legacyRunner = (await peer.CallAsync(companyPath)).Records("runners").Single(item => item.Id() == runnerId);
             Check(legacyRunner.Records("profiles").All(item => item.Text("chatReplyMode") == "unknown"),

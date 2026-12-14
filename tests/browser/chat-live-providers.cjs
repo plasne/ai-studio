@@ -32,16 +32,17 @@ async function waitFor(check, label, timeout = 240_000) {
   assert.fail(label);
 }
 
-async function provision(company, profile, name) {
+async function provision(company, profile, name, mode = 'incremental') {
   const companyPath = `/companies/${company}`;
   const runner = await waitFor(async () => (await api(companyPath)).runners
     .find(item => item.profiles.some(candidate => candidate.id === profile)),
   `${name}: selected profile not advertised`, 30_000);
   const route = runner.profiles.find(candidate => candidate.id === profile);
   assert.equal(route.supportsConversation, true);
+  assert.equal(route.chatReplyMode, mode);
   assert.ok(route.choices.some(choice => runner.profiles.some(
-    account => account.id === choice.accountId && account.chatReplyMode === 'incremental'
-  )), `${name}: route has no incremental account`);
+    account => account.id === choice.accountId && account.chatReplyMode === mode
+  )), `${name}: route has no ${mode} account`);
   return provisionOnRunner(company, runner, profile, name);
 }
 
@@ -107,6 +108,11 @@ async function run(browser, target, company) {
     assert.equal((await api(path)).posts.filter(post => post.kind === 'agent').length, 0);
     console.log(`${name} observed growing DOM ${first.length} -> ${second.length} characters before completion`);
 
+    await context.setOffline(true);
+    await row.getByRole('status').filter({ hasText: 'Reconnecting' }).waitFor();
+    assert((await row.locator('p').textContent()).startsWith(second));
+    await context.setOffline(false);
+
     const completed = await waitFor(async () => {
       const read = await api(replay);
       assert.notEqual(read.snapshot.state, 'failed', `${name}: completion failed`);
@@ -120,7 +126,8 @@ async function run(browser, target, company) {
     await open();
     await canonical.waitFor();
     assert.equal(await canonical.count(), 1);
-    console.log(`${name} canonical DOM=1 before and after reload`);
+    assert.equal(completed.attempt, reply.attempt);
+    console.log(`${name} turn ${reply.turnId} retained its partial offline, reconnected in place and rendered canonical post ${completed.finalPostId} once before and after reload`);
 
     const stopped = await send('Write a single final answer with 32 numbered paragraphs about planting fruit trees. Use ordinary text and do not use tools.');
     const stoppedRow = page.locator(`[data-chat-reply="${stopped.turnId}"]`);
@@ -165,6 +172,46 @@ async function run(browser, target, company) {
     assert(toolPost.body.includes(thread), `${name}: reply did not contain the thread ID supplied only by the tool`);
     await page.locator(`[data-chat-post="${toolPost.id}"]`).waitFor();
     console.log(`${name} returned the correct chat_list result in its originating conversation`);
+  } finally {
+    await context.close();
+  }
+}
+
+async function verifyFinalOnly(browser, company, profile) {
+  const target = await provision(company, profile, 'Codex compatibility', 'final_only');
+  const context = await browser.newContext();
+  try {
+    const { page, open } = await openChat(context, company, target.title);
+    await open();
+    const notice = page.getByText(/shows replies only after completion/);
+    await notice.waitFor();
+    await page.getByRole('button', { name: 'New chat', exact: true }).click();
+    const form = page.locator('#chat-first-message');
+    await form.getByRole('checkbox', { name: /Codex compatibility/ }).check();
+    await form.getByText(/shows replies only after completion/).waitFor();
+    await form.getByRole('button', { name: 'Discard draft', exact: true }).click();
+    await open();
+
+    const body = 'Respond only with this sentence: My compatibility reply is complete.';
+    await page.locator('#chat-draft').fill(body);
+    await notice.waitFor();
+    await page.getByRole('button', { name: 'Send', exact: true }).click();
+    const completed = await waitFor(async () => {
+      const detail = await api(target.path);
+      const prompt = detail.posts.find(post => post.body === body);
+      const reply = detail.replySnapshots.find(item => item.promptPostId === prompt?.id);
+      assert.notEqual(reply?.state, 'failed', 'Compatibility reply failed.');
+      return reply?.state === 'completed' && reply;
+    }, 'No completed compatibility reply.');
+    const replay = await api(`${target.path}/replies/${completed.turnId}/events`);
+    assert.ok(!replay.events.some(event => event.state === 'responding'));
+    const canonical = page.locator(`[data-chat-post="${completed.finalPostId}"]`);
+    await canonical.waitFor();
+    await open();
+    await canonical.waitFor();
+    assert.equal(await canonical.count(), 1);
+    assert.equal((await api(target.path)).posts.filter(post => post.kind === 'agent').length, 1);
+    console.log(`Codex compatibility disclosed before both Send paths, advertised final_only, and stored one canonical post ${completed.finalPostId} for turn ${completed.turnId} with zero public deltas`);
   } finally {
     await context.close();
   }
@@ -350,6 +397,11 @@ async function verifyOlderRetry(browser, company) {
   try {
     if (process.argv.includes('--announcements')) {
       await verifyAnnouncements(browser, company);
+      return;
+    }
+    if (process.argv.includes('--final-only')) {
+      assert.equal(profiles.length, 1, 'Supply the explicitly configured completion-only Codex route.');
+      await verifyFinalOnly(browser, company, profiles[0]);
       return;
     }
     if (process.argv.includes('--fallback')) {

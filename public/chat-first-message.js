@@ -5,14 +5,38 @@ const chatViews = ['inbox', 'chat'];
 const escapePattern = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const blank = () => ({ id: crypto.randomUUID(), people: [], agents: [], asks: [], title: '', body: '', mentions: {} });
 
+const strings = value => Array.isArray(value) && value.every(item => typeof item === 'string');
+const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const uuid = value => typeof value === 'string' && /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(value);
+
+function readDraft(key, prefix) {
+  const draft = JSON.parse(localStorage.getItem(key));
+  if (!record(draft) || !uuid(draft.id) || key !== prefix + draft.id ||
+      typeof draft.title !== 'string' || typeof draft.body !== 'string' ||
+      !strings(draft.people) || !strings(draft.agents) || !strings(draft.asks) || !record(draft.mentions)) return null;
+  if (draft.review && (!record(draft.review) || !strings(draft.review.available) || !strings(draft.review.unavailable))) return null;
+  if (draft.attachmentReview && (!record(draft.attachmentReview) ||
+      !strings(draft.attachmentReview.unsupported) || !strings(draft.attachmentReview.capable))) return null;
+  if (draft.operation && (!record(draft.operation) || !uuid(draft.operation.operationId))) return null;
+  return draft;
+}
+
 export class FirstMessage {
   constructor({ scope, imageScope, request, navigate, back, escape, render, sizeDraft }) {
     Object.assign(this, { key: `ai-studio-chat-first:${scope}`, request, navigate, back, escape, render, sizeDraft, imageScope });
     this.drafts = [];
     this.sending = new Set();
+    const prefix = `${this.key}:`;
     try {
-      this.drafts = Object.keys(localStorage).filter(key => key.startsWith(`${this.key}:`))
-        .map(key => JSON.parse(localStorage.getItem(key))).filter(Boolean);
+      for (const key of Object.keys(localStorage)) {
+        if (!key.startsWith(prefix)) continue;
+        try {
+          const draft = readDraft(key, prefix);
+          if (draft) this.drafts.push(draft);
+        } catch (error) {
+          if (!(error instanceof SyntaxError)) throw error;
+        }
+      }
     } catch {
       this.storageFailed = true;
     }
@@ -120,7 +144,8 @@ export class FirstMessage {
           <label class="field"><span>Find people and agents</span><input name="query" type="search" autocomplete="off"></label>
           <div data-first="picker"></div>
           <label class="field"><span>Chat name (optional)</span><input name="title" maxlength="160" value="${this.escape(draft.title)}"></label>
-          <label class="field"><span>Message</span><textarea data-chat-draft name="body" rows="1" maxlength="20000" placeholder="Write a message or @mention someone">${this.escape(draft.body)}</textarea></label>
+          <label class="field"><span>Message</span><textarea data-chat-draft name="body" rows="1" maxlength="20000" placeholder="Write a message or @mention someone">
+${this.escape(draft.body)}</textarea></label>
           <div data-first="mentions"></div>
           <div data-first="asks"></div>
         </fieldset>
@@ -349,6 +374,8 @@ export class FirstMessage {
         .map(agent => escape(this.label(agent))).join(', ') || 'None'}</p>
       ${agents.filter(agent => requested.has(agent.id) && !available.has(agent.id)).map(agent =>
         `<p>${escape(this.label(agent))} · Reply unavailable</p>`).join('')}
+      ${agents.filter(agent => agent.chatReplyMode === 'final_only').map(agent =>
+        `<p>${escape(this.label(agent))} shows replies only after completion.</p>`).join('')}
       ${tokens.some(token => token.choice?.kind === 'agents') ? '<p class="subtext">Remove a mention to remove its reply request.</p>' : ''}
       </fieldset>`);
     set('image-review', imageIds.length && !draft.editingImages ? agents

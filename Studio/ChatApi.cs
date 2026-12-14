@@ -11,6 +11,10 @@ internal sealed partial class ChatApi(NpgsqlDataSource database)
 {
     private const int PageSize = 40;
     private const string HasConversationProfile = "studio_runner_profile_available(r.profiles,cr.profile_id,true)";
+    private const string ConversationReplyMode = """
+        (SELECT profile->>'chatReplyMode' FROM jsonb_array_elements(r.profiles) profile
+            WHERE profile->>'id'=cr.profile_id)
+        """;
     private sealed record Identity(string Id, string Name, Guid? Company);
     // Match the history cursor order. A member's own posts never restore their list entry.
     private static string NewActivityAfter(string cursorAt, string cursorPost) => $$"""
@@ -172,12 +176,11 @@ internal sealed partial class ChatApi(NpgsqlDataSource database)
                 UNION ALL SELECT 'operator','Operator' ORDER BY name
                 """, [company], ct),
             agents = await ManyAsync(conn, null, $"""
-                SELECT a.id,a.name,EXISTS (SELECT 1 FROM agent_chat_routes cr
-                  JOIN runners r ON r.id=cr.runner_id AND r.revoked_at IS NULL
-                  WHERE cr.id=a.id AND {HasConversationProfile}) AS can_reply,
-                  EXISTS (SELECT 1 FROM agent_chat_routes cr JOIN runners r ON r.id=cr.runner_id AND r.revoked_at IS NULL
-                    WHERE cr.id=a.id AND {ChatPostImages.HasImageProfile}) AS can_receive_images
-                FROM agents a WHERE a.company_id=$1 AND NOT a.execution_worker ORDER BY a.name
+                SELECT a.id,a.name,(r.id IS NOT NULL AND {HasConversationProfile}) AS can_reply,
+                  (r.id IS NOT NULL AND {ChatPostImages.HasImageProfile}) AS can_receive_images,
+                  {ConversationReplyMode} AS chat_reply_mode
+                FROM agents a LEFT JOIN agent_chat_routes cr ON cr.id=a.id
+                LEFT JOIN runners r ON r.id=cr.runner_id AND r.revoked_at IS NULL WHERE a.company_id=$1 AND NOT a.execution_worker ORDER BY a.name
                 """, [company], ct),
             threads,
             hiddenThrough
@@ -240,7 +243,8 @@ internal sealed partial class ChatApi(NpgsqlDataSource database)
                 SELECT m.kind,m.participant AS id,
                   CASE WHEN m.participant='operator' THEN 'Operator' ELSE COALESCE(p.name,a.name,'Former participant') END AS name,
                   (r.id IS NOT NULL AND {HasConversationProfile}) AS can_reply,
-                  (r.id IS NOT NULL AND {ChatPostImages.HasImageProfile}) AS can_receive_images
+                  (r.id IS NOT NULL AND {ChatPostImages.HasImageProfile}) AS can_receive_images,
+                  {ConversationReplyMode} AS chat_reply_mode
                 FROM chat_members m LEFT JOIN activity_people p ON m.kind='human' AND p.id::text=m.participant
                 LEFT JOIN agents a ON m.kind='agent' AND a.id::text=m.participant
                 LEFT JOIN agent_chat_routes cr ON cr.id=a.id LEFT JOIN runners r ON cr.runner_id=r.id AND r.revoked_at IS NULL

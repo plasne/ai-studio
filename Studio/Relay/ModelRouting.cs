@@ -70,6 +70,13 @@ internal static class ModelRouting
         _ => false
     };
 
+    internal static string ConversationReplyMode(RelayConfig config, RoutingProfile route)
+    {
+        var modes = route.Entries.Select(entry => ConversationHarness.ReplyMode(config.Profiles[entry.AccountId])).ToArray();
+        if (modes.Contains("incremental")) return "incremental";
+        return modes.Contains("final_only") ? "final_only" : "unsupported";
+    }
+
     internal static async Task<HarnessOutcome> ExecuteAsync(RelayConfig config, string profileId, JsonElement? preference,
         bool conversation, Func<ProviderProfile, Action<string>?, Task<HarnessOutcome>> execute, CancellationToken ct, bool requiresImages = false)
     {
@@ -80,6 +87,7 @@ internal static class ModelRouting
             throw new InvalidOperationException("Choose a profile configured on the runner.");
         }
 
+        var replyMode = conversation ? ConversationReplyMode(config, route) : null;
         var saved = preference ?? default;
         var model = saved.Property("model").Optional();
         var effort = saved.Property("effort").Optional();
@@ -92,7 +100,8 @@ internal static class ModelRouting
         {
             ct.ThrowIfCancellationRequested();
             var account = config.Profiles[entry.AccountId];
-            if ((conversation && !ConversationHarness.Supports(account.Harness)) || (requiresImages && !account.NativeChatImages)) continue;
+            if (conversation && (replyMode == "unsupported" || ConversationHarness.ReplyMode(account) != replyMode)) continue;
+            if (requiresImages && !account.NativeChatImages) continue;
             if (limitedAccounts.Contains(account.Id)) continue;
             var scope = Scope(account);
             var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();

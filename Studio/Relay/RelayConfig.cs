@@ -4,7 +4,7 @@ using System.Text.RegularExpressions;
 namespace AiStudio.Relay;
 
 internal sealed record ProviderProfile(string Id, string Harness, string Account, string? Command,
-    IReadOnlyDictionary<string, string> Environment, string? SandboxMode, string? Model = null, string? ReasoningEffort = null, string? Security = null, bool NativeChatImages = false)
+    IReadOnlyDictionary<string, string> Environment, string? SandboxMode, string? Model = null, string? ReasoningEffort = null, string? Security = null, bool NativeChatImages = false, bool ChatCompletionOnly = false)
 {
     internal const string WorkspaceSandbox = "workspace-write";
     internal const string FullAccess = "danger-full-access";
@@ -76,9 +76,11 @@ internal sealed class RelayConfigFile(string? profilePath)
             if (profile.SandboxMode is not null && (profile.Harness != "codex" ||
                 profile.SandboxMode is not (ProviderProfile.WorkspaceSandbox or ProviderProfile.FullAccess)))
                 throw new InvalidOperationException($"Profile {profile.Id} has an invalid Codex execution sandbox mode.");
+            if (profile.ChatCompletionOnly && profile.Harness != "codex")
+                throw new InvalidOperationException($"Profile {profile.Id} can only enable completion-only Chat for Codex.");
             var sandbox = profile.Harness == "codex" ? profile.SandboxMode ?? ProviderProfile.WorkspaceSandbox : null;
             profiles.Add(profile.Id, new ProviderProfile(profile.Id, profile.Harness, profile.Account, profile.Command,
-                ProcessEnvironment(profile, root), sandbox, NativeChatImages: profile.Harness == "codex" && profile.NativeChatImages));
+                ProcessEnvironment(profile, root), sandbox, NativeChatImages: profile.Harness == "codex" && profile.NativeChatImages, ChatCompletionOnly: profile.ChatCompletionOnly));
         }
 
         var repositories = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -143,5 +145,5 @@ internal sealed class RelayConfigFile(string? profilePath)
     private sealed record Configuration(string? TokenFile, string? WorkspaceRoot,
         Dictionary<string, string>? Repositories, Profile[]? Profiles, JsonElement[]? RoutingProfiles, bool? EnableDemoProfile);
     private sealed record Profile(string? Id, string? Harness, string? Account, string? Command,
-        Dictionary<string, string>? Env, string[]? CopyEnv, Dictionary<string, string>? EnvFrom, string? SandboxMode, bool NativeChatImages = false);
+        Dictionary<string, string>? Env, string[]? CopyEnv, Dictionary<string, string>? EnvFrom, string? SandboxMode, bool NativeChatImages = false, bool ChatCompletionOnly = false);
 }

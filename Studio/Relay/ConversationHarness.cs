@@ -51,7 +51,8 @@ internal static class ConversationHarness
     internal static string ReplyMode(ProviderProfile profile) => profile.Harness switch
     {
         "claude" or "demo" => "incremental",
-        "codex" => CodexConversation.SupportsStreaming(profile) ? "incremental" : "final_only",
+        "codex" when profile.ChatCompletionOnly => "final_only",
+        "codex" when CodexConversation.SupportsStreaming(profile) => "incremental",
         _ => "unsupported"
     };
 
@@ -86,6 +87,10 @@ internal static class ConversationHarness
         if (!Supports(profile.Harness))
             return new HarnessOutcome("failed", Error: "Parent conversations require a Codex, Claude Code, or Local demo profile.");
 
+        var replyMode = ReplyMode(profile);
+        if (conversation.StreamReply && replyMode == "unsupported")
+            return new HarnessOutcome("failed", Error: "The selected profile cannot provide an isolated Chat reply.");
+
         var workspace = Directory.CreateTempSubdirectory("ai-studio-conversation-");
         try
         {
@@ -119,7 +124,7 @@ internal static class ConversationHarness
                     paths.Add(Path.Combine(workspace.FullName, fileName));
                 }
             }
-            if (codex && answer is not null && CodexConversation.SupportsStreaming(profile))
+            if (codex && answer is not null && replyMode == "incremental")
             {
                 var server = CreateStartInfo(profile, workspace.FullName, "codex", tools);
                 AddArguments(server, ["app-server", "--listen", "stdio://", "--strict-config",
