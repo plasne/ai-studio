@@ -1,0 +1,325 @@
+{
+  "baseline": "4fbc243def30fb755890c738ff2cdb243f265c4a",
+  "design": "8cbc0bbf60b48e65467a5e86ee2a992e37e88039",
+  "chromium": "145.0.7632.6",
+  "platform": "darwin",
+  "buildAssetsSha256": {
+    "baseline": {
+      "/index.html": "0d5f6a68dff74d9a39d3f9650aece4bd3449366f222e8016f3ee74b737d52b35",
+      "/styles.css": "2ec8fca29bd887f7a81a104b32d1be3f21b480c3ea3677adccebefe4d4486efb",
+      "/app.js": "ff8b6d3d7e566b78c1b97e157591291fd5ffebf571a274a789e0ebb0aeab6695",
+      "/chat-composer.js": "052fbc12beb19f7cf7b10df06503a3114f77df6640d1ea23bb1080773afa40c4",
+      "/chat-drafts.js": "12cf4417ac264c4e06c77187c42bfcdc764532a7f31b1f659a84a9d8927e85a9",
+      "/chat-first-message.js": "ffe72ab9e2f69e8f975f546700dc7cdc610a8b2ba5070fd3873ad21a5fa51527",
+      "/chat-images.js": "2e67361d6dc538ea50ef95fb4d2668cdc3b4bde9cf32b6e263b219b0fab04db7"
+    },
+    "candidate": {
+      "/index.html": "c02d6bdffd79385f642a210c25804256e135b8a2199014a24939ad7c425449dc",
+      "/styles.css": "2ec8fca29bd887f7a81a104b32d1be3f21b480c3ea3677adccebefe4d4486efb",
+      "/app.js": "ff8b6d3d7e566b78c1b97e157591291fd5ffebf571a274a789e0ebb0aeab6695",
+      "/chat-composer.js": "052fbc12beb19f7cf7b10df06503a3114f77df6640d1ea23bb1080773afa40c4",
+      "/chat-drafts.js": "12cf4417ac264c4e06c77187c42bfcdc764532a7f31b1f659a84a9d8927e85a9",
+      "/chat-first-message.js": "ffe72ab9e2f69e8f975f546700dc7cdc610a8b2ba5070fd3873ad21a5fa51527",
+      "/chat-images.js": "2e67361d6dc538ea50ef95fb4d2668cdc3b4bde9cf32b6e263b219b0fab04db7",
+      "/preview.css": "d8f82bf1d2687220fa7d1dd88ceca73b6d79eb72c1480f65a8301f1b7c30d72f",
+      "/preview.js": "fef25f4366217ce7b4d7f354a50a0c65b8cfb3125557a5fcf64042062a0310b8",
+      "/study.js": "10ee052604375a0c9d5869f599ec6e128f9ab068ceaa7e8bd68bc389fdaa6848"
+    }
+  },
+  "runs": [
+    {
+      "viewport": {
+        "width": 390,
+        "height": 430
+      },
+      "baseline": {
+        "dimensions": {
+          "viewport": [
+            390,
+            430
+          ],
+          "visualViewport": [
+            390,
+            430,
+            1
+          ],
+          "document": [
+            390,
+            430
+          ],
+          "scroll": [
+            0,
+            0
+          ],
+          "focus": "chat-draft",
+          "draft": "",
+          "header": {
+            "x": 0,
+            "y": 0,
+            "width": 390,
+            "height": 57,
+            "hit": true
+          },
+          "transcript": {
+            "x": 0,
+            "y": 57,
+            "width": 390,
+            "height": 257,
+            "hit": true
+          },
+          "composer": {
+            "x": 8,
+            "y": 318,
+            "width": 374,
+            "height": 106,
+            "hit": true
+          },
+          "attach": {
+            "x": 16,
+            "y": 374,
+            "width": 76.453125,
+            "height": 42,
+            "hit": true
+          },
+          "send": {
+            "x": 308,
+            "y": 373,
+            "width": 67,
+            "height": 44,
+            "hit": true
+          }
+        },
+        "controls": "Idle Send disabled as designed; enabled Send pointer hit-tested and reached by Tab; native Attach chooser opened by pointer and keyboard and reached from Send by Shift+Tab."
+      },
+      "candidate": {
+        "dimensions": {
+          "viewport": [
+            390,
+            430
+          ],
+          "visualViewport": [
+            390,
+            430,
+            1
+          ],
+          "document": [
+            390,
+            430
+          ],
+          "scroll": [
+            0,
+            0
+          ],
+          "focus": "chat-draft",
+          "draft": "",
+          "header": {
+            "x": 0,
+            "y": 0,
+            "width": 390,
+            "height": 55,
+            "hit": true
+          },
+          "transcript": {
+            "x": 0,
+            "y": 55,
+            "width": 390,
+            "height": 309,
+            "hit": true
+          },
+          "composer": {
+            "x": 8,
+            "y": 364,
+            "width": 374,
+            "height": 60,
+            "hit": true
+          },
+          "attach": {
+            "x": 209,
+            "y": 372,
+            "width": 44,
+            "height": 44,
+            "hit": true
+          },
+          "send": {
+            "x": 308,
+            "y": 371,
+            "width": 67,
+            "height": 46,
+            "hit": true
+          }
+        },
+        "controls": "Idle Send disabled as designed; enabled Send pointer hit-tested and reached by Tab; native Attach chooser opened by pointer and keyboard and reached from Send by Shift+Tab."
+      },
+      "delta": {
+        "transcript": 52,
+        "composer": -46
+      },
+      "unread": {
+        "firstEligible": "entry-8",
+        "arrivals": [
+          "entry-10",
+          "entry-11"
+        ],
+        "before": {
+          "anchor": "entry-1",
+          "offset": -56,
+          "scrollTop": 64,
+          "focus": "chat-draft"
+        },
+        "after": {
+          "anchor": "entry-1",
+          "offset": -56,
+          "scrollTop": 64,
+          "focus": "chat-draft"
+        }
+      }
+    },
+    {
+      "viewport": {
+        "width": 1280,
+        "height": 800
+      },
+      "baseline": {
+        "dimensions": {
+          "viewport": [
+            1280,
+            800
+          ],
+          "visualViewport": [
+            1280,
+            800,
+            1
+          ],
+          "document": [
+            1280,
+            800
+          ],
+          "scroll": [
+            0,
+            0
+          ],
+          "focus": "chat-draft",
+          "draft": "",
+          "header": {
+            "x": 570.1875,
+            "y": 100,
+            "width": 657.625,
+            "height": 57,
+            "hit": true
+          },
+          "transcript": {
+            "x": 570.1875,
+            "y": 157,
+            "width": 657.625,
+            "height": 506,
+            "hit": true
+          },
+          "composer": {
+            "x": 582.1875,
+            "y": 667,
+            "width": 633.625,
+            "height": 106,
+            "hit": true
+          },
+          "attach": {
+            "x": 590.1875,
+            "y": 723,
+            "width": 76.453125,
+            "height": 42,
+            "hit": true
+          },
+          "send": {
+            "x": 1141.8125,
+            "y": 722,
+            "width": 67,
+            "height": 44,
+            "hit": true
+          }
+        },
+        "controls": "Idle Send disabled as designed; enabled Send pointer hit-tested and reached by Tab; native Attach chooser opened by pointer and keyboard and reached from Send by Shift+Tab."
+      },
+      "candidate": {
+        "dimensions": {
+          "viewport": [
+            1280,
+            800
+          ],
+          "visualViewport": [
+            1280,
+            800,
+            1
+          ],
+          "document": [
+            1280,
+            800
+          ],
+          "scroll": [
+            0,
+            0
+          ],
+          "focus": "chat-draft",
+          "draft": "",
+          "header": {
+            "x": 570.1875,
+            "y": 100,
+            "width": 657.625,
+            "height": 57,
+            "hit": true
+          },
+          "transcript": {
+            "x": 570.1875,
+            "y": 157,
+            "width": 657.625,
+            "height": 504,
+            "hit": true
+          },
+          "composer": {
+            "x": 582.1875,
+            "y": 665,
+            "width": 633.625,
+            "height": 108,
+            "hit": true
+          },
+          "attach": {
+            "x": 590.1875,
+            "y": 721,
+            "width": 76.453125,
+            "height": 44,
+            "hit": true
+          },
+          "send": {
+            "x": 1141.8125,
+            "y": 721,
+            "width": 67,
+            "height": 44,
+            "hit": true
+          }
+        },
+        "controls": "Idle Send disabled as designed; enabled Send pointer hit-tested and reached by Tab; native Attach chooser opened by pointer and keyboard and reached from Send by Shift+Tab."
+      },
+      "delta": {
+        "transcript": -2,
+        "composer": 2
+      },
+      "unread": {
+        "firstEligible": "entry-8",
+        "arrivals": [
+          "entry-10",
+          "entry-11"
+        ],
+        "before": {
+          "anchor": "entry-1",
+          "offset": -52,
+          "scrollTop": 64,
+          "focus": "chat-draft"
+        },
+        "after": {
+          "anchor": "entry-1",
+          "offset": -52,
+          "scrollTop": 64,
+          "focus": "chat-draft"
+        }
+      }
+    }
+  ]
+}
