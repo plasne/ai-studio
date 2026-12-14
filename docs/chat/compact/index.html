@@ -1,0 +1,857 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
+<title>Fieldnotes · AI Studio Chat design study</title>
+<script>
+  (() => {
+    const param = new URLSearchParams(window.location.search).get("clawpilotTheme");
+    const theme =
+      param || (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+    document.documentElement.setAttribute("data-theme", theme);
+  })();
+</script>
+<style>
+:root {
+  color-scheme: light;
+  --cp-bg: #f7f4ef;
+  --cp-bg-elevated: #fcfbf8;
+  --cp-surface: #ffffff;
+  --cp-surface-soft: #f5f5f5;
+  --cp-border: #dedede;
+  --cp-border-strong: #919191;
+  --cp-text: #242424;
+  --cp-text-muted: #5c5c5c;
+  --cp-text-soft: #6f6f6f;
+  --cp-accent: #b11f4b;
+  --cp-accent-hover: #9a1a41;
+  --cp-accent-soft: rgba(177, 31, 75, 0.08);
+  --cp-accent-fg: #ffffff;
+  --cp-success: #16a34a;
+  --cp-danger: #dc2626;
+  --cp-warning: #f59e0b;
+  --cp-link: #0078d4;
+  --cp-shadow: 0 18px 48px rgba(0, 0, 0, 0.12);
+  --cp-overlay: rgba(255, 255, 255, 0.8);
+  --cp-panel: rgba(255, 255, 255, 0.86);
+  --cp-panel-strong: rgba(255, 255, 255, 0.96);
+  --cp-sheen: rgba(255, 255, 255, 0.55);
+  --cp-highlight: rgba(177, 31, 75, 0.12);
+}
+html[data-theme="dark"] {
+  color-scheme: dark;
+  --cp-bg: #3d3b3a;
+  --cp-bg-elevated: #343231;
+  --cp-surface: #292929;
+  --cp-surface-soft: #2e2e2e;
+  --cp-border: #474747;
+  --cp-border-strong: #5f5f5f;
+  --cp-text: #dedede;
+  --cp-text-muted: #919191;
+  --cp-text-soft: #b0b0b0;
+  --cp-accent: #fd8ea1;
+  --cp-accent-hover: #fb7b91;
+  --cp-accent-soft: rgba(253, 142, 161, 0.14);
+  --cp-accent-fg: #1a1a1a;
+  --cp-success: #4ade80;
+  --cp-danger: #f87171;
+  --cp-warning: #fbbf24;
+  --cp-link: #4da6ff;
+  --cp-shadow: 0 18px 48px rgba(0, 0, 0, 0.32);
+  --cp-overlay: rgba(41, 41, 41, 0.88);
+  --cp-panel: rgba(41, 41, 41, 0.72);
+  --cp-panel-strong: rgba(41, 41, 41, 0.96);
+  --cp-sheen: rgba(255, 255, 255, 0.04);
+  --cp-highlight: rgba(253, 142, 161, 0.12);
+}
+* { box-sizing:border-box }
+body { margin:0; background:var(--cp-bg); color:var(--cp-text); font:16px/1.5 "Segoe UI", Aptos, Calibri, -apple-system, BlinkMacSystemFont, sans-serif }
+button,input,textarea { font:inherit; color:inherit }
+button { cursor:pointer; padding:0 12px; min-height:44px; border:0; border-radius:10px; background:transparent }
+button:hover { background:var(--cp-accent-soft) }
+button:disabled, button[aria-disabled=true] { cursor:default; color:var(--cp-text-soft) }
+button.primary[aria-disabled=true] { background:var(--cp-surface-soft); color:var(--cp-text-soft) }
+:focus-visible { outline:3px solid var(--cp-accent); outline-offset:2px }
+button.icon { display:inline-grid; place-items:center; position:relative; flex:none; width:44px; padding:0 }
+svg { width:20px; height:20px; fill:none; stroke:currentColor; stroke-width:1.75; stroke-linecap:round; stroke-linejoin:round }
+h1,h2,p { margin:0 }
+small,.muted,time { color:var(--cp-text-muted) }
+[hidden] { display:none !important }
+.sr { position:absolute; width:1px; height:1px; clip-path:inset(50%); overflow:hidden; top:0; left:0 }
+.shell { height:100dvh; display:grid; grid-template:40px minmax(0,1fr) / 264px minmax(0,1fr); overflow:hidden }
+.mast { grid-column:1/-1; display:flex; align-items:center; padding:0 16px; justify-content:space-between; border-bottom:1px solid var(--cp-border); background:var(--cp-bg-elevated); font-size:13px }
+.brand { letter-spacing:.14em; font-weight:750; text-transform:uppercase }
+.mark { color:var(--cp-accent); margin-right:8px }
+.unread { color:var(--cp-accent); font-size:11px; font-weight:650; letter-spacing:0; text-transform:none; white-space:nowrap }
+.unread::before { content:""; display:inline-block; width:6px; height:6px; border-radius:50%; background:currentColor; margin-inline:6px 4px; vertical-align:2px }
+.fixture { font-size:12px; min-height:32px; padding:0 4px; white-space:nowrap }
+.rail { overflow:auto; padding:16px 12px; border-right:1px solid var(--cp-border) }
+.rail-top,.row,.toolbar,.meta,.dialog-actions,.chips { display:flex; align-items:center; gap:8px }
+.rail-top { justify-content:space-between; margin-bottom:12px }
+.rail h2 { font-size:20px }
+.new,.primary { background:var(--cp-accent); color:var(--cp-accent-fg); font-weight:650 }
+.new:hover,.primary:hover { background:var(--cp-accent-hover) }
+input[type=search] { width:100%; min-height:44px; background:var(--cp-surface); border:1px solid var(--cp-text-soft); border-radius:10px; padding:0 12px }
+#chat-list { display:grid; gap:4px; padding-top:12px }
+.thread { text-align:left; padding:8px 12px; border-inline-start:3px solid transparent; overflow-wrap:anywhere }
+.thread[aria-current=true] { border-inline-start-color:var(--cp-accent); background:var(--cp-accent-soft) }
+.thread small { display:block }
+.detail { min-width:0; min-height:0; display:grid; grid-template-rows:auto minmax(0,1fr) auto; background:var(--cp-surface) }
+.toolbar { min-height:56px; padding:4px 16px; border-bottom:1px solid var(--cp-border); gap:4px }
+.heading { flex:1; min-width:0 }
+.heading h1 { font-size:18px; line-height:1.2; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+.heading small { display:block; font-size:12px }
+.run-control { display:flex; align-items:center; flex:none; gap:4px; min-width:44px; padding:0 4px; font-size:12px; line-height:1.25; text-align:left }
+.run-control svg { flex:none }
+.run-context { max-width:84px; overflow-wrap:anywhere }
+.run-context small { display:block; font-size:11px }
+.compact { display:none !important }
+.timeline { overflow:auto; overscroll-behavior:contain; scrollbar-gutter:stable; min-height:0 }
+.reading { max-width:680px; padding:16px 20px; margin:auto; overflow-wrap:anywhere }
+.date { display:flex; align-items:center; gap:12px; letter-spacing:.14em; text-transform:uppercase; font-size:11px; color:var(--cp-text-muted) }
+.date::after { content:""; flex:1; height:1px; background:var(--cp-border) }
+.unread-divider { display:flex; align-items:center; gap:8px; margin:12px 0 0; color:var(--cp-text-muted); font-size:12px; font-weight:600 }
+.unread-divider::after { content:""; flex:1; height:1px; background:var(--cp-border) }
+.post { margin:12px 0; padding:0 12px; border-inline-start:2px solid var(--cp-border); line-height:1.45 }
+.post.mine { border-inline-start-color:var(--cp-accent) }
+.meta { flex-wrap:wrap; font-size:13px; min-height:28px; gap:8px }
+.meta time { font-size:12px }
+.meta button,.event button { font-size:13px; color:var(--cp-accent); text-decoration:underline; text-underline-offset:3px }
+.event { padding:0 8px; margin:4px 0; background:var(--cp-bg); border-radius:10px; color:var(--cp-text-muted); font-size:13px }
+.event button { text-align:left }
+.post img,.attachment img { display:block; max-width:100%; height:64px; object-fit:contain; margin:4px 0 }
+.composer-wrap { border-top:1px solid var(--cp-border); background:var(--cp-bg-elevated) }
+.composer { max-width:680px; margin:auto; padding:8px 12px }
+.composer .row { border:1px solid var(--cp-text-soft); border-radius:10px; padding:3px; background:var(--cp-surface) }
+.composer textarea { width:100%; resize:none; field-sizing:content; min-height:40px; max-height:min(7em, 24dvh); padding:8px 4px; border:none; background:transparent; overflow:auto }
+.composer textarea:focus-visible { outline-offset:-2px; border-radius:6px }
+.composer .route { margin:0 4px; font-size:12px; color:var(--cp-text-muted); padding:0 4px; text-align:left; text-decoration:underline }
+.composer .route svg { display:none }
+.chips { flex-wrap:wrap }
+.attachment { display:flex; gap:8px; align-items:center; font-size:13px; overflow-wrap:anywhere }
+.error:empty, .chips:empty { display:none }
+.error { border-inline-start:3px solid var(--cp-danger); padding:4px 8px; margin-bottom:4px; font-size:14px }
+dialog { padding:16px; width:min(440px,calc(100% - 24px)); max-height:calc(100dvh - 24px); overflow:auto; border:1px solid var(--cp-text-soft); border-radius:16px; background:var(--cp-surface); color:var(--cp-text) }
+dialog::backdrop { background:var(--cp-overlay) }
+dialog h2 { font-size:20px; margin-bottom:4px }
+dialog p { margin:4px 0 8px }
+.dialog-actions { justify-content:flex-end; margin-top:8px }
+.outlined,.chip { border:1px solid var(--cp-text-soft) }
+.destructive { color:var(--cp-text); border:1px solid var(--cp-danger); font-weight:650 }
+.destructive:hover { background:var(--cp-accent-soft) }
+.chip { border-radius:10px; padding-left:8px; font-size:13px }
+.picker { margin-top:8px }
+.history-boundary { padding:8px; border-inline-start:2px solid var(--cp-accent); background:var(--cp-surface-soft); font-size:14px }
+#picker-gate { font-size:13px }
+[role=listbox] { max-height:148px; overflow:auto; margin:8px 0; padding:4px; display:grid; gap:2px }
+[role=option] { min-height:44px; display:flex; justify-content:space-between; gap:8px; align-items:center; padding:0 8px; border-radius:6px; cursor:pointer }
+[role=option].active { outline:2px solid var(--cp-accent); outline-offset:-2px }
+[role=option][aria-selected=true] { background:var(--cp-accent-soft) }
+.run { display:grid; grid-template-columns:auto 1fr; gap:4px 16px }
+.run dd { margin:0; font-weight:650 }
+.stack { display:grid; justify-items:start; gap:4px }
+#notice { grid-column:1/-1; position:absolute; bottom:112px; right:8px; max-width:calc(100% - 16px); z-index:1; padding:8px 12px; background:var(--cp-surface); border:1px solid var(--cp-text-soft); border-radius:10px; pointer-events:none }
+@media (max-width:680px) {
+  .shell { grid-template:32px minmax(0,1fr) / minmax(0,1fr) }
+  .shell:not(.browse) .rail,.shell.browse .detail { display:none }
+  .compact.icon { display:inline-grid !important }
+  .toolbar { padding:0 4px; min-height:48px; gap:0 }
+  .heading h1 { font-size:16px }
+  .heading small { display:none }
+  .run-context { max-width:60px }
+  .reading { padding:8px 12px }
+  .composer { padding:4px 8px 8px }
+}
+@media (max-height:480px) {
+  dialog:has(.picker) { padding:12px }
+  dialog:has(.picker) h2 { line-height:1.2 }
+  dialog:has(.picker) p { margin:4px 0 }
+  .picker { margin-top:4px }
+  [role=listbox] { max-height:96px; margin:4px 0; padding:2px }
+  #picker-status { font-size:13px }
+  .history-boundary { padding:4px 8px; line-height:1.3 }
+  #picker-gate { line-height:1.3 }
+}
+@media (max-width:680px) and (max-height:480px) {
+  .composer { display:grid; grid-template-columns:44px minmax(0,1fr); align-items:center; gap:0 4px }
+  .composer .error,.composer .chips { grid-column:1/-1 }
+  .composer .route { display:grid; place-items:center; margin:0; padding:0 }
+  .composer .route svg { display:block }
+  .composer .route span { display:none }
+  .composer .row { gap:4px }
+  .composer textarea { min-width:0 }
+}
+</style>
+<div class="shell" id="shell">
+  <div class="mast"><span class="brand"><span class="mark" aria-hidden="true">◆</span>AI Studio / Chat <span class="unread" id="chat-unread" hidden>Unread<span class="sr"> activity</span></span></span><small id="study-label">Interactive design study</small><button class="fixture" id="queue-arrivals" hidden>Queue demo arrivals</button></div>
+  <aside class="rail" aria-label="Chats">
+    <div class="rail-top"><h2>Chats</h2><button class="new" id="new">+ New chat</button></div>
+    <input type="search" id="search" aria-label="Search chats" placeholder="Search chats">
+    <nav id="chat-list" aria-label="Conversations"></nav>
+  </aside>
+  <main class="detail" aria-labelledby="title">
+    <header class="toolbar">
+      <button class="icon compact" id="back" aria-label="Back to chats" title="Back to chats" data-icon="back"></button>
+      <div class="heading"><h1 id="title" tabindex="-1"></h1><small id="subtitle"></small></div>
+      <button class="icon" id="participants" aria-label="Participants" title="Participants" data-icon="people"></button>
+      <button class="icon" id="add" aria-label="Add people" title="Add people" data-icon="add"></button>
+      <button class="run-control" id="run"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4M7 11h2l2-3 2 5 2-2h2"/></svg><span class="run-context"><strong id="run-agent"></strong><small id="run-label"></small></span></button>
+      <button class="icon" id="more" aria-label="Chat options" title="Chat options" data-icon="more"></button>
+    </header>
+    <section class="timeline" tabindex="0" aria-label="Transcript"><div class="reading" id="reading"></div></section>
+    <div class="composer-wrap" id="composer-wrap">
+      <form class="composer" id="composer">
+        <div class="error" id="send-error" role="alert"></div>
+        <div class="chips" id="attachments"></div>
+        <button class="route" id="delivery" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h5m4 0h7M4 12h10m4 0h2M4 18h2m4 0h10M9 4v4m9 2v4m-8 2v4"/></svg><span id="delivery-label"></span></button>
+        <div class="row">
+          <button class="icon" id="attach" type="button" aria-label="Attach images" title="Attach images" data-icon="attach"></button>
+          <input type="file" id="file" multiple accept="image/png,image/jpeg,image/webp" hidden>
+          <textarea id="message" rows="1" aria-label="Message" placeholder="Write a message…"></textarea>
+          <button class="icon primary" id="send" type="submit" aria-label="Send message" title="Send message" data-icon="send"></button>
+        </div>
+      </form>
+    </div>
+  </main>
+</div>
+<div id="notice" role="status" hidden></div>
+<div id="announcement" class="sr" role="status"></div>
+<div id="unread-announcement" class="sr" role="status"></div>
+<dialog id="modal" aria-labelledby="modal-title"><div id="modal-body"></div></dialog>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const paths = {
+  back: '<path d="m15 5-7 7 7 7"/>',
+  people: '<circle cx="9" cy="8" r="3"/><path d="M3 19v-2a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v2m1-14a3 3 0 0 1 0 6m2 2a4 4 0 0 1 3 4v2"/>',
+  add: '<circle cx="9" cy="8" r="3"/><path d="M3 19v-2a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v2m4-14v8m-4-4h8"/>',
+  more: '<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>',
+  attach: '<path d="m8 13 6-6a3 3 0 0 1 4 4l-8 8a5 5 0 0 1-7-7l9-9m-6 12 7-7"/>',
+  send: '<path d="M12 20V4m-7 7 7-7 7 7"/>',
+};
+for (const el of document.querySelectorAll('[data-icon]')) {
+  el.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true">${paths[el.dataset.icon]}</svg>`;
+}
+const escape = text => String(text).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]);
+const params = new URLSearchParams(location.search);
+const scenario = params.get('case');
+const simulateAdd = scenario === 'add-preview';
+const directory = [
+  {id:'mara', name:'Mara Vale', kind:'Person'}, {id:'ivo', name:'Ivo Reed', kind:'Person'},
+  {id:'atlas', name:'Atlas', kind:'Agent'}, {id:'quill', name:'Quill', kind:'Agent'},
+  {id:'fern', name:'Fern', kind:'Agent'},
+];
+const person = id => directory.find(p => p.id === id);
+const names = ids => ids.map(id => person(id).name).join(', ');
+const runs = {
+  R16: {agent:'quill', runner:'Studio West', harness:'Claude Code', model:'Claude Sonnet 4.6'},
+  R17: {agent:'atlas', runner:'Studio West', harness:'Codex'},
+  R18: {agent:'quill', runner:'Studio East', ...(scenario === 'switch-unknown' ? {} : {harness:'Claude Code', model:'Claude Sonnet 4.6'})},
+  R19: {agent:'quill', pending:true},
+};
+const intake = [
+  {id:'p1', kind:'user', by:'You', time:'10:24', text:'Can we make the field guide easier to skim before the trail opens?'},
+  {id:'p2', kind:'reply', by:'Atlas', time:'10:25', text:'Start with the trailhead map. Move seasonal notes into a short checklist people can scan on the way out.', run:'R17'},
+  {id:'raw1', kind:'worker', text:'Routine worker output'},
+  {id:'silent1', kind:'silent', text:'No reply'},
+  {id:'queued1', kind:'environment', previousRun:'R16', run:'R19'},
+  {id:'other1', kind:'environment', previousRun:'R17', run:'R18'},
+  {id:'switch1', kind:'environment', previousRun:'R16', run:'R18'},
+  {id:'switch1', kind:'environment', previousRun:'R16', run:'R18'},
+  {id:'p3', kind:'reply', by:'Quill', time:'10:28', text:'The checklist now leads with what to bring, where to refill water, and when the gate closes.', run:'R18'},
+];
+const changedEnvironment = intake.slice(-3);
+const simulateSwitch = scenario === 'switch' || scenario === 'switch-unknown';
+let chats = [
+  {id:'field', title:'Trail guide', members:['mara','atlas','quill'], run:simulateSwitch ? 'R16' : 'R18',
+    posts:simulateSwitch ? intake.slice(0, -3) : intake, preview:'Field notes and a checklist'},
+  ...(scenario === 'empty' ? [] : [{id:'signs', title:'Wayfinding signs', members:['quill'], run:'R19', posts:[], preview:'Waiting for the first note'}]),
+  ...(scenario === 'delete-types' ? [{id:'mara', title:'Mara Vale', members:['mara'], posts:[], preview:'Direct chat'}] : []),
+];
+if (scenario === 'action') intake.push({id:'need1', kind:'action', text:'Atlas needs your approval before it can continue.'});
+const initiallyRead = new Set(intake.map(post => post.id));
+const unreadDemo = scenario === 'unread';
+const demoBatch = [
+  {id:'batch-prejoin', kind:'user', beforeJoin:true, by:'Ivo Reed', time:'09:00', text:'Pre-join fixture, not visible'},
+  {id:'batch-worker', kind:'worker', text:'Worker fixture, not visible'},
+  {id:'batch-human', kind:'user', by:'Mara Vale', time:'10:42', text:'The printed maps are at the visitor desk. I left two spares for the morning crew.'},
+  {id:'batch-reply', kind:'reply', by:'Quill', time:'10:42', text:'I added a note about the spare maps to the handoff checklist.', run:'R18'},
+];
+let batchQueued = false;
+if (unreadDemo) {
+  const history = [
+    'The north gate opens at eight. The volunteer crew will meet at the shelter.',
+    'The west loop is open again. Use the marked path around the wet section.',
+    'We checked the distance markers against the map and corrected the last turn.',
+    'The trailhead shelter has a noticeboard for seasonal closures.',
+    'The printed guide now uses the same trail names as the signs.',
+    'The water refill is beside the visitor desk. The outdoor tap is closed.',
+    'The short loop takes about forty minutes from the visitor desk.',
+    'We left the old map at the desk as a reference for the morning crew.',
+    'The new route card has a large-print version next to the standard stack.',
+    'Please leave the first stack on the left so visitors can reach it easily.',
+  ].map((text, i) => ({id:`history-${i}`, kind:'user', by:'Mara Vale', time:`10:${29 + i}`, text}));
+  history.forEach(post => initiallyRead.add(post.id));
+  chats[0].posts.push(...history, {id:'return-reply', kind:'reply', by:'Atlas', time:'10:40',
+    text:'The route card and the large-print copy are ready for a final check.', run:'R17'});
+}
+let next = 0, nextRun = 19, selected, unavailableLink = false, returnTo, noticeTimer, picker, deleteFailed = false, sendFailed = false;
+const drafts = {};
+const draft = () => drafts[selected] ??= {text:'', members:[], files:[], ask:null, position:null};
+const active = () => chats.find(chat => chat.id === selected);
+const visibleChats = () => chats.filter(chat => !deleted.has(chat.id));
+const members = () => active()?.members ?? draft().members;
+const modal = $('modal');
+const timeline = document.querySelector('.timeline');
+const storage = `compact-chat-study:${scenario ?? 'normal'}`;
+const deletionStorage = `${storage}:deleted`;
+const unreadStorage = `${storage}:read:demo-viewer`;
+let deleted = new Set();
+let read = new Set();
+let batchDelivered = false;
+let storageFailed = false;
+try {
+  deleted = new Set(JSON.parse(sessionStorage.getItem(deletionStorage) ?? '[]'));
+  const saved = JSON.parse(sessionStorage.getItem(storage) ?? '{}');
+  for (const [id, value] of Object.entries(saved)) if (!deleted.has(id)) drafts[id] = {...value};
+  const savedUnread = JSON.parse(sessionStorage.getItem(unreadStorage) ?? '{}');
+  read = new Set(savedUnread.read ?? []);
+  batchDelivered = unreadDemo && savedUnread.batchDelivered === true;
+} catch { storageFailed = true; }
+if (batchDelivered && !deleted.has('field')) chats[0].posts.push(...demoBatch);
+const incoming = chats.find(chat => chat.id === params.get('activity'));
+if (incoming && !deleted.has(incoming.id)) {
+  incoming.posts.push({id:'later', kind:'reply', by:person(incoming.members[0]).name, time:'Now', text:'Later fixture message'});
+  incoming.preview = 'Later fixture message';
+  chats = [incoming, ...chats.filter(chat => chat !== incoming)];
+}
+const linked = params.get('thread');
+unavailableLink = linked !== null && !visibleChats().some(chat => chat.id === linked);
+selected = linked === null ? visibleChats()[0]?.id ?? null : unavailableLink ? null : linked;
+function persist() {
+  try { sessionStorage.setItem(storage, JSON.stringify(Object.fromEntries(Object.entries(drafts).filter(([id]) => !id.startsWith('local-'))))); }
+  catch { storageFailed = true; }
+}
+function announce(text) {
+  clearTimeout(noticeTimer);
+  $('notice').hidden = false;
+  $('notice').textContent = text;
+  noticeTimer = setTimeout(() => { $('notice').hidden = true; }, 4000);
+}
+function openDialog(title, body, origin, focusId) {
+  dwell.clear();
+  if (!modal.open) returnTo = origin;
+  $('modal-body').innerHTML = `<h2 id="modal-title">${escape(title)}</h2>${body}`;
+  if (!modal.open) modal.showModal();
+  $(focusId).focus();
+}
+modal.addEventListener('close', () => { if (!modal.open) returnTo?.focus(); });
+const close = () => modal.close();
+const done = '<div class="dialog-actions"><button class="outlined" id="done">Done</button></div>';
+function list() {
+  const term = $('search').value.toLowerCase();
+  const visible = visibleChats();
+  const rows = visible.filter(c => `${c.title} ${names(c.members)} ${c.preview}`.toLowerCase().includes(term));
+  $('chat-list').innerHTML = `${drafts.new?.members.length || drafts.new?.text || drafts.new?.files.length ?
+    '<button class="thread" id="resume">Resume draft<small>Only in this tab</small></button>' : ''}${rows.map(c =>
+    `<button class="thread" id="thread-${c.id}" data-chat="${c.id}" ${selected === c.id ? 'aria-current="true"' : ''}>
+    <strong>${escape(c.title)}</strong><span class="unread" data-unread hidden>Unread</span><small>${escape(c.preview)}${drafts[c.id]?.text ? ' · Draft' : ''}</small></button>`
+  ).join('') || `<p class="muted">${visible.length ? 'No matching chats.' : 'No chats in your list.'}</p>`}`;
+  updateIndicators();
+}
+function environmentLabel(post, chat = active()) {
+  const from = runs[post.previousRun], to = runs[post.run];
+  if (!from || !to || from.agent !== to.agent || from.pending || to.pending) return '';
+  const changed = field => from[field] && to[field] && from[field] !== to[field];
+  const changes = [
+    changed('runner') && `Moved to ${to.runner}`,
+    changed('harness') && `Harness: ${to.harness}`,
+    changed('model') && `Model: ${to.model}`,
+  ].filter(Boolean);
+  if (!changes.length) return '';
+  return `${chat.members.filter(id => person(id).kind === 'Agent').length > 1 ? `${person(to.agent).name}: ` : ''}${changes.join(' · ')}`;
+}
+function visiblePosts(chat) {
+  return [...new Map((chat?.posts ?? []).map(post => [post.id, post])).values()].filter(post =>
+    !post.beforeJoin && (['user','reply','action'].includes(post.kind) ||
+      (post.kind === 'environment' && environmentLabel(post, chat))));
+}
+const readKey = (chat, post) => `${chat.id}:${post.id}`;
+function unreadPosts(chat) {
+  if (!chat || deleted.has(chat.id)) return [];
+  return visiblePosts(chat).filter(post => post.by !== 'You' && !(post.kind === 'reply' && post.state) &&
+    !initiallyRead.has(post.id) && !read.has(readKey(chat, post)));
+}
+function updateIndicators() {
+  const unreadChats = new Set(visibleChats().filter(chat => unreadPosts(chat).length).map(chat => chat.id));
+  $('chat-unread').hidden = !unreadChats.size;
+  for (const row of $('chat-list').querySelectorAll('[data-chat]')) {
+    row.querySelector('[data-unread]').hidden = !unreadChats.has(row.dataset.chat);
+  }
+}
+function persistUnread() {
+  try { sessionStorage.setItem(unreadStorage, JSON.stringify({read:[...read], batchDelivered})); }
+  catch { announce('Read status could not be saved in this preview. It may return on reload.'); }
+}
+function postMarkup(post) {
+  const entry = `data-post="${post.id}"`;
+  if (post.kind === 'environment') {
+    const label = environmentLabel(post);
+    return `<div ${entry} class="event"><button data-run="${post.run}">${escape(label)} · View run ${post.run}</button></div>`;
+  }
+  if (post.kind === 'action') return `<div ${entry} class="event"><button id="action-required" aria-label="Action required: review request">${escape(post.text)} Review request</button></div>`;
+  return `<article ${entry} class="post ${post.by === 'You' ? 'mine' : ''}">
+    <div class="meta"><strong>${escape(post.by)}</strong><time>${post.time}</time>
+      ${post.state ? `<span class="muted">${post.state}</span>` : ''}
+      ${post.run && post.state !== 'Queued' ? `<button data-run="${post.run}">Run ${post.run}</button>` : ''}</div>
+    <p>${escape(post.text).replaceAll('\n', '<br>')}</p>
+    ${(post.files ?? []).map(f => `<img src="${escape(f.url)}" alt="${escape(f.name)}">`).join('')}
+    ${post.state === 'Responding' || post.state === 'Queued' ? `<button class="outlined" data-stop="${post.id}">Stop reply</button>` : ''}
+    ${post.state === 'Stopped' ? `<button class="outlined" data-retry="${post.id}">Retry reply</button>` : ''}
+  </article>`;
+}
+function renderTimeline(follow = false) {
+  const chat = active();
+  const first = unreadPosts(chat)[0]?.id;
+  const markup = visiblePosts(chat).map(post => {
+    const body = postMarkup(post);
+    return post.id === first ? `<p class="unread-divider" id="unread-divider" role="separator" aria-label="New since you last viewed"><span aria-hidden="true">New since you last viewed</span></p>${body}` : body;
+  }).join('');
+  const html = markup ? `<div class="date">Today / Conversation</div>${markup}` :
+    `<p class="muted">${unavailableLink ? 'This thread is not available in your chat view. Return to Chats to see your conversations.' : selected === 'new' ? 'Pick recipients, then send the first message.' : active() ? 'No messages yet.' : 'Select a chat or start a new one.'}</p>`;
+  const reading = $('reading');
+  const divider = $('unread-divider');
+  if (divider && divider.nextElementSibling?.dataset.post !== first) divider.remove();
+  const template = document.createElement('template');
+  template.innerHTML = html;
+  const key = node => node.dataset.post ?? (node.id || node.tagName);
+  const current = new Map([...reading.children].map(node => [key(node), node]));
+  const desired = [...template.content.children].map(node => {
+    const old = current.get(key(node));
+    current.delete(key(node));
+    if (old?.outerHTML === node.outerHTML) return old;
+    old?.replaceWith(node);
+    return node;
+  });
+  current.forEach(node => node.remove());
+  desired.forEach((node, i) => {
+    if (reading.children[i] !== node) reading.insertBefore(node, reading.children[i] ?? null);
+  });
+  if (follow) timeline.scrollTop = timeline.scrollHeight;
+}
+function showUnread() {
+  const divider = $('unread-divider');
+  if (divider) timeline.scrollTop += divider.getBoundingClientRect().top - timeline.getBoundingClientRect().top;
+  return Boolean(divider);
+}
+const dwell = new Map();
+function observeRead(now = performance.now()) {
+  const chat = active();
+  const bounds = timeline.getBoundingClientRect();
+  const eligible = new Set();
+  let changed = false;
+  if (chat && bounds.height && document.hasFocus() && document.visibilityState === 'visible' && !modal.open) {
+    for (const post of unreadPosts(chat)) {
+      const rect = $('reading').querySelector(`[data-post="${post.id}"]`).getBoundingClientRect();
+      const shown = Math.min(rect.bottom, bounds.bottom) - Math.max(rect.top, bounds.top);
+      if (shown < Math.min(48, rect.height)) continue;
+      eligible.add(post.id);
+      if (!dwell.has(post.id)) dwell.set(post.id, now);
+      if (now - dwell.get(post.id) < 1000) continue;
+      read.add(readKey(chat, post));
+      changed = true;
+    }
+  }
+  for (const id of dwell.keys()) if (!eligible.has(id)) dwell.delete(id);
+  if (changed) {
+    persistUnread();
+    renderTimeline();
+    updateIndicators();
+  }
+}
+function effectiveAsk() {
+  const agents = members().filter(id => person(id).kind === 'Agent');
+  if (members().length === 1 && agents.length === 1) return agents[0];
+  return agents.includes(draft().ask) ? draft().ask : null;
+}
+function composerState() {
+  const ask = effectiveAsk();
+  const audience = members().length ? `To ${members().length + 1}` : '';
+  const label = audience ? 'Delivery options' : 'Choose recipients';
+  const intent = ask ? `Ask ${person(ask).name}` : '';
+  $('delivery-label').textContent = [audience, intent || label].filter(Boolean).join(' · ');
+  $('delivery').title = [label, audience, intent].filter(Boolean).join(' · ');
+  $('delivery').setAttribute('aria-label', $('delivery').title);
+  $('send').setAttribute('aria-disabled', String(!(members().length && (draft().text.trim() || draft().files.length))));
+}
+function renderAttachments() {
+  $('attachments').innerHTML = draft().files.map((f,i) =>
+    `<div class="attachment"><img src="${escape(f.url)}" alt=""><span>${escape(f.name)} · Ready</span><button type="button" data-remove-file="${i}" aria-label="Remove ${escape(f.name)}">×</button></div>`
+  ).join('');
+}
+function renderRunContext() {
+  const id = active()?.run;
+  const run = runs[id];
+  const agent = run ? person(run.agent).name : '';
+  const label = run ? `Run ${id}` : 'Runs';
+  $('run-agent').textContent = agent;
+  $('run-label').textContent = label;
+  $('run').title = run ? `Run summary: ${agent} · ${label}` : 'Run summary';
+  $('run').setAttribute('aria-label', $('run').title);
+}
+function render(follow = true) {
+  list();
+  const chat = active(), enabled = Boolean(chat || selected === 'new');
+  $('title').textContent = chat?.title ?? (unavailableLink ? 'Thread unavailable' : enabled ? 'New chat' : 'No chat selected');
+  $('subtitle').textContent = enabled ? `${members().length + 1} participants` : '';
+  for (const id of ['participants','add','composer-wrap']) $(id).hidden = !enabled;
+  for (const id of ['run','more']) $(id).hidden = !chat;
+  renderRunContext();
+  $('add').setAttribute('aria-label', selected === 'new' ? 'Choose recipients' : 'Add people');
+  $('add').title = $('add').getAttribute('aria-label');
+  $('message').value = enabled ? draft().text : '';
+  $('send-error').textContent = enabled ? draft().error ?? '' : '';
+  if (enabled) { renderAttachments(); composerState(); }
+  renderTimeline(follow);
+}
+function select(id) {
+  if (selected) draft().position = timeline.scrollHeight - timeline.clientHeight - timeline.scrollTop;
+  dwell.clear();
+  selected = id;
+  unavailableLink = false;
+  persist();
+  $('shell').classList.remove('browse');
+  render();
+  if (!showUnread() && draft().position != null) timeline.scrollTop -= draft().position;
+  $('title').focus({preventScroll:true});
+}
+$('chat-list').onclick = e => {
+  const id = e.target.closest('[data-chat]')?.dataset.chat;
+  if (id) select(id);
+  else if (e.target.closest('#resume')) { select('new'); openPicker($('add')); }
+};
+$('search').oninput = list;
+$('new').onclick = () => { select('new'); openPicker($('add')); };
+$('back').onclick = () => {
+  dwell.clear();
+  $('shell').classList.add('browse');
+  $('unread-announcement').textContent = '';
+  ($(`thread-${selected}`) ?? $('resume') ?? $('new')).focus();
+};
+function openPicker(origin) {
+  const isNew = selected === 'new';
+  const canSave = isNew || simulateAdd;
+  picker = {chosen:new Set(isNew ? members() : []), existing:isNew ? [] : [...members()], options:[], index:-1};
+  openDialog(isNew ? 'Choose recipients' : 'Add people', `
+    <p class="muted">${isNew ? 'You are included automatically.' : `Already here: You${members().length ? `, ${escape(names(members()))}` : ''}.`}</p>
+    <div id="chosen" class="chips" aria-label="Selected recipients"></div>
+    <input class="picker" id="query" type="search" role="combobox" aria-label="Search people and agents" placeholder="Search people and agents"
+      aria-controls="results" aria-expanded="true" aria-autocomplete="list">
+    <div id="results" role="listbox" aria-label="People and agents" aria-multiselectable="true"></div>
+    <p class="muted" id="picker-status" role="status"></p>
+    ${isNew ? '' : `<p class="history-boundary" id="history-boundary">New people and agents can’t access messages, attachments, or run details from before they join.</p>
+    <p class="muted" id="picker-gate">${simulateAdd ? 'Simulation only. No real access is granted.' : 'Adding is off until access limits can be enforced.'}</p>`}
+    <div class="dialog-actions"><button id="picker-cancel">Cancel</button><button class="primary" id="picker-save" ${isNew ? '' : 'aria-describedby="history-boundary picker-gate"'}>${isNew ? 'Use recipients' : 'Add selected'}</button></div>`,
+    origin, 'query');
+  $('picker-cancel').onclick = close;
+  $('picker-save').onclick = () => {
+    if (!canSave || (!isNew && !picker.chosen.size)) return;
+    if (isNew) draft().members = [...picker.chosen];
+    else active().members.push(...picker.chosen);
+    if (!members().includes(draft().ask)) draft().ask = null;
+    persist(); render(false); close();
+    announce(isNew ? `${members().length} recipients selected.` : 'Participants added in this simulation.');
+  };
+  $('query').oninput = () => { picker.index = -1; updatePicker(); };
+  $('query').onkeydown = event => {
+    const {key} = event;
+    if (event.isComposing) return;
+    if (key === 'Escape') { event.preventDefault(); close(); return; }
+    if (!picker.options.length) return;
+    if (key === 'ArrowDown' || key === 'ArrowUp') {
+      event.preventDefault();
+      const last = picker.options.length - 1;
+      picker.index = key === 'ArrowDown' ? (picker.index >= last ? 0 : picker.index + 1) : (picker.index <= 0 ? last : picker.index - 1);
+      updatePicker();
+      $(`option-${picker.options[picker.index].id}`).scrollIntoView({block:'nearest'});
+    } else if (key === 'Enter' && picker.index >= 0) {
+      event.preventDefault();
+      toggle(picker.options[picker.index].id);
+    }
+  };
+  $('results').onmousedown = e => e.preventDefault();
+  $('results').onclick = e => {
+    const button = e.target.closest('[data-choice]');
+    if (button) { toggle(button.dataset.choice); $('query').focus(); }
+  };
+  $('chosen').onclick = e => {
+    const button = e.target.closest('[data-remove]');
+    if (button) { toggle(button.dataset.remove); $('query').focus(); }
+  };
+  updatePicker();
+}
+function toggle(id) {
+  if (!picker.chosen.delete(id)) picker.chosen.add(id);
+  updatePicker();
+}
+function updatePicker() {
+  const term = $('query').value.trim().toLowerCase();
+  picker.options = directory.filter(p => !picker.existing.includes(p.id) && `${p.name} ${p.kind}`.toLowerCase().includes(term));
+  $('results').innerHTML = picker.options.map((p,i) =>
+    `<div role="option" id="option-${p.id}" data-choice="${p.id}" aria-selected="${picker.chosen.has(p.id)}" class="${i === picker.index ? 'active' : ''}">
+      <span>${p.name}</span><small>${p.kind}${picker.chosen.has(p.id) ? ' · Selected' : ''}</small></div>`
+  ).join('');
+  if (picker.options[picker.index]) $('query').setAttribute('aria-activedescendant', `option-${picker.options[picker.index].id}`);
+  else $('query').removeAttribute('aria-activedescendant');
+  $('chosen').innerHTML = [...picker.chosen].map(id =>
+    `<span class="chip">${person(id).name}<button data-remove="${id}" aria-label="Remove ${person(id).name}">×</button></span>`).join('');
+  $('picker-status').textContent = `${picker.chosen.size} selected${picker.options.length ? '.' : ' · No matching people or agents.'}`;
+  $('picker-save').disabled = selected !== 'new' && (!simulateAdd || !picker.chosen.size);
+}
+$('add').onclick = () => openPicker($('add'));
+$('participants').onclick = () => {
+  openDialog('Participants', `<p>You · Person</p>${members().map(id => `<p>${person(id).name} · ${person(id).kind}</p>`).join('')}
+    <div class="dialog-actions"><button id="manage-add">${selected === 'new' ? 'Choose recipients' : 'Add people'}</button><button class="outlined" id="done">Done</button></div>`, $('participants'), 'done');
+  $('manage-add').onclick = () => openPicker($('participants'));
+  $('done').onclick = close;
+};
+$('delivery').onclick = () => {
+  if (!members().length) { openPicker($('delivery')); return; }
+  const agents = members().filter(id => person(id).kind === 'Agent');
+  const ask = effectiveAsk();
+  openDialog('Delivery options', `<p>Visible to You, ${escape(names(members()))}.</p>
+    ${members().length === 1 && ask ? `<p>${person(ask).name} is asked to reply in this direct chat.</p>` :
+      `<label>Ask to reply <select id="ask"><option value="">No one explicitly asked</option>${agents.map(id => `<option value="${id}" ${id === ask ? 'selected' : ''}>${person(id).name}</option>`).join('')}</select></label>`}
+    <p class="muted">Preview routes are simulated. See the design notes for production routing.</p>${done}`, $('delivery'), 'done');
+  if ($('ask')) $('ask').onchange = e => { draft().ask = e.target.value; persist(); composerState(); };
+  $('done').onclick = close;
+};
+function openRun(id, origin) {
+  const run = runs[id] ?? {};
+  const field = key => escape(run[key] ?? (run.pending ? (key === 'runner' ? 'Pending — not started' : 'Pending') : run.agent ? 'Unavailable — not reported' : 'Unavailable'));
+  const canSimulate = simulateSwitch && origin === $('run') && active()?.id === 'field' && active().run === 'R16';
+  openDialog(run.agent ? `${person(run.agent).name} · Run ${id}` : 'Run summary',
+    `<p class="muted">${run.pending ? 'Waiting for execution to start.' : run.agent ? 'Execution details reported for this run.' : 'No execution recorded for this chat.'}</p>
+    <dl class="run"><dt>Runner</dt><dd>${field('runner')}</dd><dt>Harness</dt><dd>${field('harness')}</dd><dt>Model</dt><dd>${field('model')}</dd></dl>
+    ${canSimulate ? '<button class="outlined" id="simulate">Simulate next execution</button>' : ''}${done}`, origin, 'done');
+  $('done').onclick = close;
+  if (canSimulate) $('simulate').onclick = () => {
+    active().run = 'R18';
+    active().posts.push(...changedEnvironment);
+    renderRunContext();
+    renderTimeline(true);
+    close();
+    announce(`${environmentLabel(changedEnvironment[0])}. Run R18 is available in the transcript.`);
+  };
+}
+$('run').onclick = () => openRun(active()?.run, $('run'));
+$('more').onclick = () => {
+  openDialog('Chat options', `<div class="stack"><button id="delete-thread">Delete thread…</button>
+    ${params.get('role') === 'operator' ? '<button id="diagnostics">View diagnostics</button>' : ''}</div>${done}`, $('more'), 'delete-thread');
+  $('delete-thread').onclick = showDelete;
+  if ($('diagnostics')) $('diagnostics').onclick = () => {
+    openDialog('Diagnostics · operator preview', `<p>Production would open an authorized run diagnostics surface. No traces or raw errors are included in this preview.</p>${done}`, $('more'), 'done');
+    $('done').onclick = close;
+  };
+  $('done').onclick = close;
+};
+function showDelete() {
+  const chat = active();
+  openDialog(`Delete “${chat.title}” from your chats?`, `
+    <p>This removes the thread from your chat view and discards your unsent draft and attachments. New messages won’t bring it back or notify you about this thread.</p>
+    <p>Other participants keep their access and shared history. The service may retain records under existing access controls.</p>
+    <p class="error" id="delete-error" role="alert"></p>
+    <div class="dialog-actions"><button class="outlined" id="cancel-delete">Cancel</button><button class="destructive" id="confirm-delete">Delete thread</button></div>`, $('more'), 'cancel-delete');
+  $('cancel-delete').onclick = close;
+  $('confirm-delete').onclick = () => {
+    const remaining = visibleChats();
+    const index = remaining.indexOf(chat);
+    const updated = new Set([...deleted, chat.id]);
+    try {
+      if (scenario === 'delete-fail' && !deleteFailed) {
+        deleteFailed = true;
+        throw new Error('Simulated deletion rejection');
+      }
+      sessionStorage.setItem(deletionStorage, JSON.stringify([...updated]));
+    } catch {
+      $('delete-error').textContent = 'Couldn’t delete this thread. It’s still in your chats, and your draft is unchanged.';
+      $('confirm-delete').textContent = 'Retry delete';
+      return;
+    }
+    deleted = updated;
+    if (chat.id === 'field') {
+      $('queue-arrivals').hidden = true;
+      $('unread-announcement').textContent = '';
+    }
+    delete drafts[chat.id]; persist();
+    selected = remaining[index + 1]?.id ?? remaining[index - 1]?.id ?? null;
+    $('search').value = '';
+    $('shell').classList.add('browse');
+    render();
+    returnTo = $(`thread-${selected}`) ?? $('new');
+    close();
+    announce('Thread deleted from your chats.');
+  };
+}
+async function addFiles(files) {
+  const target = draft();
+  const errors = [];
+  for (const file of files) {
+    if (!['image/png','image/jpeg','image/webp'].includes(file.type) || file.size > 10 * 1024 * 1024 || target.files.length >= 4) {
+      errors.push(`${file.name}: choose PNG, JPEG or WebP under 10 MB, up to 4 images.`);
+      continue;
+    }
+    try {
+      const url = await new Promise((resolve,reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = reject;
+        reader.readAsDataURL(file);
+      });
+      target.files.push({name:file.name,url});
+    } catch { errors.push(`${file.name}: could not read image. Choose it again.`); }
+  }
+  persist();
+  if (target === draft()) {
+    renderAttachments(); composerState();
+    $('send-error').textContent = errors.join(' ') || (storageFailed ? 'Draft storage is full or unavailable. Images are only available on this page.' : '');
+  }
+}
+$('attach').onclick = () => $('file').click();
+$('file').onchange = e => { addFiles([...e.target.files]); e.target.value = ''; };
+$('composer').ondragover = e => { if ([...e.dataTransfer.types].includes('Files')) e.preventDefault(); };
+$('composer').ondrop = e => { if (e.dataTransfer.files.length) { e.preventDefault(); addFiles([...e.dataTransfer.files]); } };
+$('message').onpaste = e => { if (e.clipboardData.files.length) addFiles([...e.clipboardData.files]); };
+$('attachments').onclick = e => {
+  const button = e.target.closest('[data-remove-file]');
+  if (!button) return;
+  draft().files.splice(Number(button.dataset.removeFile), 1); persist(); renderAttachments(); composerState(); $('attach').focus();
+};
+$('message').oninput = e => {
+  draft().text = e.target.value; persist(); composerState();
+  if (storageFailed && !draft().error) $('send-error').textContent = 'Draft storage unavailable. Keep this page open.';
+};
+$('message').onkeydown = e => {
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
+    e.preventDefault();
+    if (!e.repeat) $('composer').requestSubmit();
+  }
+};
+$('composer').onsubmit = e => {
+  e.preventDefault();
+  if ($('send').getAttribute('aria-disabled') === 'true') {
+    announce(!members().length ? 'Choose at least one recipient.' : 'Write a message or attach an image.');
+    return;
+  }
+  const current = draft();
+  const asked = effectiveAsk();
+  if (scenario === 'send-fail' && !sendFailed) {
+    sendFailed = true;
+    current.error = 'Message was not sent. Text and images are saved. Use Send message to retry.';
+    $('send-error').textContent = current.error;
+    persist();
+    return;
+  }
+  if (selected === 'new') {
+    chats.unshift({id:`local-${crypto.randomUUID()}`, title:names(current.members), members:[...current.members], run:null, posts:[], preview:'New conversation'});
+    delete drafts.new;
+    selected = chats[0].id;
+  }
+  const chat = active();
+  chat.posts.push({id:`p-local-${++next}`, kind:'user', by:'You', time:'Now', text:current.text, files:[...current.files], state:'Sent'});
+  chat.preview = current.text || 'Image attachment';
+  delete drafts[chat.id];
+  persist(); render(); $('message').focus();
+  announce('Message sent.');
+  if (asked) {
+    const post = {id:`r-local-${++next}`, kind:'reply', agent:asked, by:person(asked).name, time:'Now', text:'', state:'Queued'};
+    chat.posts.push(post);
+    startReply(chat, post);
+  }
+};
+function startReply(chat, post) {
+  const id = `R${++nextRun}`;
+  runs[id] = {agent:post.agent, pending:true};
+  chat.run = id;
+  post.state = 'Queued';
+  if (active() === chat) { renderRunContext(); renderTimeline(true); }
+  post.timer = setTimeout(() => {
+    runs[id] = {agent:post.agent, runner:'Studio East'};
+    post.run = id;
+    post.state = 'Responding';
+    post.text = 'I can turn those notes into';
+    const update = () => {
+      updateIndicators();
+      if (active() !== chat || deleted.has(chat.id)) return;
+      const follow = timeline.scrollHeight - timeline.clientHeight - timeline.scrollTop < 48;
+      const focused = document.activeElement?.dataset.stop === post.id;
+      renderTimeline(follow);
+      if (focused) (timeline.querySelector(`[data-stop="${post.id}"]`) ?? $('message')).focus();
+    };
+    update();
+    if (active() === chat) $('announcement').textContent = `${post.by} is responding.`;
+    post.timer = setTimeout(() => {
+      post.state = '';
+      post.text = 'I can turn those notes into a one-page field checklist.';
+      update();
+      if (active() === chat) announce(`${post.by} replied.`);
+    }, 3500);
+  }, 900);
+}
+$('reading').onclick = e => {
+  const btn = e.target.closest('button');
+  if (!btn) return;
+  if (btn.dataset.run) openRun(btn.dataset.run, btn);
+  else if (btn.id === 'action-required') {
+    openDialog('Approval needed', `<p>Atlas cannot continue until the requested action is reviewed. In production, open the authorized approval item; this fixture does not change approvals.</p>${done}`, btn, 'done');
+    $('done').onclick = close;
+  } else {
+    const chat = active();
+    const post = chat?.posts.find(p => p.id === (btn.dataset.stop ?? btn.dataset.retry));
+    if (!post) return;
+    if (btn.dataset.stop) {
+      clearTimeout(post.timer);
+      post.state = 'Stopped';
+      renderTimeline(false);
+      timeline.querySelector(`[data-retry="${post.id}"]`).focus();
+      announce('Reply stopped. Partial reply kept.');
+    } else {
+      startReply(chat, post);
+      timeline.querySelector(`[data-stop="${post.id}"]`).focus();
+      announce('Retrying reply, not resending your message.');
+    }
+  }
+};
+if (!selected && !unavailableLink) $('shell').classList.add('browse');
+render();
+showUnread();
+if (unavailableLink) $('title').focus();
+else if (selected && params.has('focus')) $('message').focus({preventScroll:true});
+setInterval(observeRead, 100);
+timeline.addEventListener('scroll', () => observeRead(), {passive:true});
+window.addEventListener('blur', () => dwell.clear());
+document.addEventListener('visibilitychange', () => dwell.clear());
+modal.addEventListener('close', () => dwell.clear());
+if (unreadDemo) {
+  $('study-label').hidden = true;
+  const queue = $('queue-arrivals');
+  queue.hidden = batchDelivered || deleted.has('field');
+  queue.onclick = () => {
+    if (batchQueued || batchDelivered) return;
+    batchQueued = true;
+    queue.setAttribute('aria-disabled', 'true');
+    queue.textContent = 'Batch queued';
+    setTimeout(() => {
+      if (deleted.has('field')) return;
+      batchDelivered = true;
+      queue.textContent = 'Batch arrived';
+      chats.find(chat => chat.id === 'field').posts.push(...demoBatch);
+      persistUnread();
+      if (selected === 'field') renderTimeline();
+      updateIndicators();
+      $('unread-announcement').textContent = 'New activity in Trail guide.';
+    }, 3500);
+  };
+}
+</script>
+</html>

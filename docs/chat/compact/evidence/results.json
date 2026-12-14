@@ -1,0 +1,273 @@
+{
+  "surface": "Standalone design prototype, not real app shell",
+  "prototypeSha256": "738cdba85042e3792d25823b8bcbe4f7e61a7ec02cf34122520d4b76dc305915",
+  "chromium": "145.0.7632.6",
+  "results": [
+    {
+      "viewport": {
+        "width": 1280,
+        "height": 800
+      },
+      "dimensions": {
+        "header": {
+          "x": 264,
+          "y": 40,
+          "width": 1016,
+          "height": 56
+        },
+        "composer": {
+          "x": 432,
+          "y": 688,
+          "width": 680,
+          "height": 112
+        },
+        "transcript": {
+          "x": 264,
+          "y": 96,
+          "width": 1016,
+          "height": 591
+        },
+        "delivery": {
+          "x": 448,
+          "y": 696,
+          "width": 134.265625,
+          "height": 44
+        },
+        "attach": {
+          "x": 448,
+          "y": 744,
+          "width": 44,
+          "height": 44
+        },
+        "send": {
+          "x": 1052,
+          "y": 744,
+          "width": 44,
+          "height": 44
+        },
+        "focused": "message",
+        "documentHeight": 800,
+        "documentWidth": 1280
+      },
+      "unreadArrivals": {
+        "before": {
+          "focus": "message",
+          "scrollTop": 42,
+          "scrollHeight": 1096,
+          "anchor": "p1",
+          "anchorY": 98.5,
+          "transcript": {
+            "x": 264,
+            "y": 96,
+            "width": 1016,
+            "height": 591
+          },
+          "composer": {
+            "x": 432,
+            "y": 688,
+            "width": 680,
+            "height": 112
+          },
+          "documentHeight": 800,
+          "pageScroll": 0,
+          "controls": {
+            "attach": {
+              "x": 448,
+              "y": 744,
+              "width": 44,
+              "height": 44,
+              "hit": "attach"
+            },
+            "send": {
+              "x": 1052,
+              "y": 744,
+              "width": 44,
+              "height": 44,
+              "hit": "send"
+            }
+          }
+        },
+        "after": {
+          "focus": "message",
+          "scrollTop": 42,
+          "scrollHeight": 1268,
+          "anchor": "p1",
+          "anchorY": 98.5,
+          "transcript": {
+            "x": 264,
+            "y": 96,
+            "width": 1016,
+            "height": 591
+          },
+          "composer": {
+            "x": 432,
+            "y": 688,
+            "width": 680,
+            "height": 112
+          },
+          "documentHeight": 800,
+          "pageScroll": 0,
+          "controls": {
+            "attach": {
+              "x": 448,
+              "y": 744,
+              "width": 44,
+              "height": 44,
+              "hit": "attach"
+            },
+            "send": {
+              "x": 1052,
+              "y": 744,
+              "width": 44,
+              "height": 44,
+              "hit": "send"
+            }
+          }
+        }
+      },
+      "checks": [
+        "Focused idle layout, compact transcript gain, 44px touch targets hit-test, keyboard reaches Send/Attach, Attach opens file chooser, no document overflow",
+        "Quiet transcript; two agents with Atlas R17 receipt independent of Quill R18 header; actual and unavailable fields",
+        "Pre-confirmation disclosure, disabled existing add, simulated add, keyboard selection/removal and focus return; independent new-chat send; named pending run",
+        "Verified runner-move copy names Quill once, skips pending/cross-agent replay, opens its run receipt and makes no claim about unavailable fields",
+        "Action-required disclosure and separate authorized diagnostics preview",
+        "Personal Delete thread for group, direct human and direct agent; cancel/Escape and focus; failure keeps draft/image through reload; retry, successor and empty list; subsequent activity does not resurface or notify; old link unavailable; independent fixture view untouched",
+        "Draft text/image restore, Shift+Enter and synthetic IME guard, send rejection/retry, reply stop/partial/retry without repost or rebinding older receipt",
+        "Accessible Chat and row unread indicators, keyboard return, named divider before first eligible unread; focus, visible anchor and scroll preserved on simultaneous arrivals; Attach/Send reachable; read and unread survive reload, own sends never count, hidden entries and personally deleted thread stay quiet"
+      ]
+    },
+    {
+      "viewport": {
+        "width": 390,
+        "height": 430
+      },
+      "dimensions": {
+        "header": {
+          "x": 0,
+          "y": 32,
+          "width": 390,
+          "height": 48
+        },
+        "composer": {
+          "x": 0,
+          "y": 366,
+          "width": 390,
+          "height": 64
+        },
+        "transcript": {
+          "x": 0,
+          "y": 80,
+          "width": 390,
+          "height": 285
+        },
+        "delivery": {
+          "x": 8,
+          "y": 374,
+          "width": 44,
+          "height": 44
+        },
+        "attach": {
+          "x": 60,
+          "y": 374,
+          "width": 44,
+          "height": 44
+        },
+        "send": {
+          "x": 334,
+          "y": 374,
+          "width": 44,
+          "height": 44
+        },
+        "focused": "message",
+        "documentHeight": 430,
+        "documentWidth": 390
+      },
+      "unreadArrivals": {
+        "before": {
+          "focus": "message",
+          "scrollTop": 42,
+          "scrollHeight": 1381,
+          "anchor": "p1",
+          "anchorY": 74.5,
+          "transcript": {
+            "x": 0,
+            "y": 80,
+            "width": 390,
+            "height": 285
+          },
+          "composer": {
+            "x": 0,
+            "y": 366,
+            "width": 390,
+            "height": 64
+          },
+          "documentHeight": 430,
+          "pageScroll": 0,
+          "controls": {
+            "attach": {
+              "x": 60,
+              "y": 374,
+              "width": 44,
+              "height": 44,
+              "hit": "attach"
+            },
+            "send": {
+              "x": 334,
+              "y": 374,
+              "width": 44,
+              "height": 44,
+              "hit": "send"
+            }
+          }
+        },
+        "after": {
+          "focus": "message",
+          "scrollTop": 42,
+          "scrollHeight": 1600,
+          "anchor": "p1",
+          "anchorY": 74.5,
+          "transcript": {
+            "x": 0,
+            "y": 80,
+            "width": 390,
+            "height": 285
+          },
+          "composer": {
+            "x": 0,
+            "y": 366,
+            "width": 390,
+            "height": 64
+          },
+          "documentHeight": 430,
+          "pageScroll": 0,
+          "controls": {
+            "attach": {
+              "x": 60,
+              "y": 374,
+              "width": 44,
+              "height": 44,
+              "hit": "attach"
+            },
+            "send": {
+              "x": 334,
+              "y": 374,
+              "width": 44,
+              "height": 44,
+              "hit": "send"
+            }
+          }
+        }
+      },
+      "checks": [
+        "Focused idle layout, compact transcript gain, 44px touch targets hit-test, keyboard reaches Send/Attach, Attach opens file chooser, no document overflow",
+        "Quiet transcript; two agents with Atlas R17 receipt independent of Quill R18 header; actual and unavailable fields",
+        "Pre-confirmation disclosure, disabled existing add, simulated add, keyboard selection/removal and focus return; independent new-chat send; named pending run",
+        "Verified runner-move copy names Quill once, skips pending/cross-agent replay, opens its run receipt and makes no claim about unavailable fields",
+        "Action-required disclosure and separate authorized diagnostics preview",
+        "Personal Delete thread for group, direct human and direct agent; cancel/Escape and focus; failure keeps draft/image through reload; retry, successor and empty list; subsequent activity does not resurface or notify; old link unavailable; independent fixture view untouched",
+        "Draft text/image restore, Shift+Enter and synthetic IME guard, send rejection/retry, reply stop/partial/retry without repost or rebinding older receipt",
+        "Accessible Chat and row unread indicators, keyboard return, named divider before first eligible unread; focus, visible anchor and scroll preserved on simultaneous arrivals; Attach/Send reachable; read and unread survive reload, own sends never count, hidden entries and personally deleted thread stay quiet"
+      ]
+    }
+  ]
+}
