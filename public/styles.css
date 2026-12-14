@@ -370,3 +370,7 @@ button.org-disclosure:hover {background:var(--paper)}
 @media(max-width:660px) {
   .page-header:has(.actions) {flex-wrap:wrap}
 }
+
+.chat-draft-badge {color:#274a40; background:#e6f1eb; border-radius:4px; padding:0 6px; font-size:14px}
+.chat-saved-revision {padding:8px 0; overflow-wrap:anywhere}
+.chat-saved-revision p {white-space:pre-wrap}

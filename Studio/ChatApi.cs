@@ -20,14 +20,21 @@ internal sealed class ChatApi(NpgsqlDataSource database)
         var parts = request.Path.Value!.Split('/', StringSplitOptions.RemoveEmptyEntries);
         var identity = await IdentifyAsync(conn, token, isOperator, ct);
         if (parts is ["api", "chats", "session"] && method == "GET")
-            return new { identity.Name, companyId = identity.Company };
+            return new { identity.Id, identity.Name, companyId = identity.Company };
         Require(parts.Length is 3 or 4, 404, "Chat route not found.");
         var company = Id(parts[2], "Company");
         Require(identity.Company is null || identity.Company == company, 404, "Company not found.");
         await Organization.RequireCompanyAsync(conn, company, ct);
         if (method == "GET")
-            return parts.Length == 3 ? await ListAsync(conn, company, identity, ct)
-                : await DetailAsync(conn, company, Id(parts[3], "Chat"), identity, request.Query["before"].ToString(), ct);
+        {
+            if (parts.Length == 3) return await ListAsync(conn, company, identity, ct);
+            var thread = Id(parts[3], "Chat");
+            if (!request.Query.TryGetValue("operationId", out var key))
+                return await DetailAsync(conn, company, thread, identity, request.Query["before"].ToString(), ct);
+            await RequireMemberAsync(conn, null, company, thread, identity, false, ct);
+            var receipt = await ReadPostReceiptAsync(conn, null, company, identity.Id, Id(key.ToString(), "Operation"), ct);
+            return new { postId = receipt?.GuidValue("threadId") == thread ? receipt.GuidValue("postId") : (Guid?)null };
+        }
 
         Require(method == "POST", 405, "Use GET or POST.");
         return (await cluster.WriteAsync(async () =>
@@ -45,7 +52,7 @@ internal sealed class ChatApi(NpgsqlDataSource database)
             {
                 var thread = Id(parts[3], "Chat");
                 await RequireMemberAsync(conn, tx, company, thread, identity, true, ct);
-                result = await SendAsync(conn, tx, thread, identity, body, ct);
+                result = await SendAsync(conn, tx, company, thread, identity, body, ct);
             }
             await tx.CommitAsync(ct);
             return result;
@@ -96,7 +103,7 @@ internal sealed class ChatApi(NpgsqlDataSource database)
     {
         var chat = await RequireMemberAsync(conn, null, company, thread, identity, false, ct);
         var olderThan = before.Length == 0 ? (Guid?)null : Id(before, "Message cursor");
-        var rows = await ReadPostsAsync(conn, null, thread, olderThan, ct);
+        var rows = await ReadPostsAsync(conn, null, thread, olderThan, ct, identity.Id);
         return new
         {
             chat,
@@ -119,11 +126,13 @@ internal sealed class ChatApi(NpgsqlDataSource database)
     }
 
     private static Task<List<Dictionary<string, object?>>> ReadPostsAsync(NpgsqlConnection conn, NpgsqlTransaction? tx,
-        Guid thread, Guid? before, CancellationToken ct) => ManyAsync(conn, tx, """
-        SELECT id,kind,author,author_name,body,created_at FROM chat_posts p WHERE p.thread_id=$1 AND (
+        Guid thread, Guid? before, CancellationToken ct, string? actor = null) => ManyAsync(conn, tx, """
+        SELECT p.id,p.kind,p.author,p.author_name,p.body,p.created_at,r.operation_id
+        FROM chat_posts p LEFT JOIN chat_post_receipts r ON r.post_id=p.id AND r.actor=$4::text
+        WHERE p.thread_id=$1 AND (
           $2::uuid IS NULL OR (p.created_at,p.id)<(SELECT created_at,id FROM chat_posts WHERE thread_id=$1 AND id=$2))
         ORDER BY p.created_at DESC,p.id DESC LIMIT $3
-        """, [thread, before, PageSize + 1], ct);
+        """, [thread, before, PageSize + 1, actor], ct);
 
     private static async Task<object> CreateAsync(NpgsqlConnection conn, NpgsqlTransaction tx, Guid company, Identity identity,
         JsonElement body, CancellationToken ct, Guid? agentParticipant = null)
@@ -157,12 +166,38 @@ internal sealed class ChatApi(NpgsqlDataSource database)
         return new { id = thread };
     }
 
-    private static async Task<object> SendAsync(NpgsqlConnection conn, NpgsqlTransaction tx, Guid thread, Identity identity,
+    private static Task<Dictionary<string, object?>?> ReadPostReceiptAsync(NpgsqlConnection conn, NpgsqlTransaction? tx,
+        Guid company, string actor, Guid operation, CancellationToken ct) => OneAsync(conn, tx, """
+        SELECT thread_id,post_id,fingerprint FROM chat_post_receipts WHERE company_id=$1 AND actor=$2 AND operation_id=$3
+        """, [company, actor, operation], ct);
+
+    private static async Task<object> SendAsync(NpgsqlConnection conn, NpgsqlTransaction tx, Guid company, Guid thread, Identity identity,
         JsonElement body, CancellationToken ct)
     {
         var message = body.Property("body").Text("Message", 20000);
+        Guid? operation = null;
+        string? fingerprint = null;
+        if (body.Property("operationId").ValueKind != JsonValueKind.Undefined)
+        {
+            operation = Id(body.Property("operationId").Optional(), "Operation");
+            var asks = Members(body, "askAgents").Select(value => Id(value, "Agent")).Distinct().Order().ToArray();
+            fingerprint = Digest(JsonSerializer.Serialize(new { thread, message, asks }));
+            await ExecuteAsync(conn, tx, "SELECT pg_advisory_xact_lock(hashtextextended($1,0))",
+                [$"chat-post:{company:D}:{identity.Id}:{operation:D}"], ct);
+            var receipt = await ReadPostReceiptAsync(conn, tx, company, identity.Id, operation.Value, ct);
+            if (receipt is not null)
+            {
+                Require(receipt.TextValue("fingerprint") == fingerprint, 409, "This operation already sent a different message.");
+                return new { id = receipt.GuidValue("postId") };
+            }
+        }
         var post = await AddPostAsync(conn, tx, thread, "human", identity.Id, identity.Name, message, ct);
         await QueueRepliesAsync(conn, tx, thread, post, message, body, null, ct);
+        if (operation.HasValue)
+            await ExecuteAsync(conn, tx, """
+                INSERT INTO chat_post_receipts(company_id,actor,operation_id,fingerprint,thread_id,post_id)
+                VALUES ($1,$2,$3,$4,$5,$6)
+                """, [company, identity.Id, operation, fingerprint, thread, post], ct);
         return new { id = post };
     }
 
