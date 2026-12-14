@@ -282,7 +282,7 @@ app.Map("/api/{**remainder}", async (HttpContext http) =>
 
 await app.StartAsync();
 var stop = app.Lifetime.ApplicationStopping;
-var tasks = new List<Task> { wake.ListenAsync(stop), MaintainAsync(studio, watchers, cluster, stop), conversationJobs.RunAsync(cluster, stop) };
+var tasks = new List<Task> { wake.ListenAsync(stop), MaintainAsync(studio, watchers, database, cluster, stop), conversationJobs.RunAsync(cluster, stop) };
 if (Env("STUDIO_LOCAL_RUNNER", "1") != "0")
     tasks.Add(RunLocalWorkersAsync(database, cluster, localOrigin, profilePath, stop));
 if (Uri.TryCreate(Environment.GetEnvironmentVariable("STUDIO_GATEWAY_URL"), UriKind.Absolute, out var gateway))
@@ -369,14 +369,15 @@ static void OpenWindow(string url)
     using var process = Process.Start(command);
 }
 
-static async Task MaintainAsync(StudioApi studio, ActivityWatchers watchers, Cluster cluster, CancellationToken ct)
+static async Task MaintainAsync(StudioApi studio, ActivityWatchers watchers, NpgsqlDataSource database, Cluster cluster, CancellationToken ct)
 {
     using var timer = new PeriodicTimer(TimeSpan.FromSeconds(2));
     while (await timer.WaitForNextTickAsync(ct))
     {
-        if (!cluster.IsLeader) continue;
         try
         {
+            await ChatImageUploads.ExpireAsync(database, ct);
+            if (!cluster.IsLeader) continue;
             await cluster.WriteAsync(async () =>
             {
                 await studio.MaintainAsync(ct);
