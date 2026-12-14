@@ -117,6 +117,7 @@ public sealed partial class Cluster
             var image = new SyncImage(Text(grant, "revision") ?? "", Property(grant, "data"));
             await using var connection = await _database.OpenConnectionAsync(ct);
             await using var transaction = await connection.BeginTransactionAsync(ct);
+            await CopyChatImagesAsync(connection, transaction, image.Data, before.MasterOrigin!, ct);
             await InstallAsync(connection, transaction, image, ct);
             var row = (await Sql.OneAsync(connection, transaction, """
                 UPDATE sync_identity SET role='master',master_id=node_id,master_origin=$1,epoch=$2,handoff=NULL,

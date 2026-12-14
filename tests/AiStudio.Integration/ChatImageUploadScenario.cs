@@ -7,16 +7,14 @@ internal static class ChatImageUploadScenario
 {
     private const int ChunkBytes = 2_000_000;
     private const int MaxBytes = 10_000_000;
-    private static readonly byte[] Png = Convert.FromBase64String(
+    internal static readonly byte[] Png = Convert.FromBase64String(
         "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVR42mP8L6fFwMDAxMDAwMDAAAAQUwFLqODtdgAAAABJRU5ErkJggg==");
 
     internal static async Task RunAsync(Peer peer, string chats, Guid thread, string memberToken, string outsiderToken)
     {
         var path = chats + "/image-uploads";
         var jpeg = Convert.FromBase64String(
-            "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/" +
-            "2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAACAAIDASIAAhEBAxEB/" +
-            "8QAFQABAQAAAAAAAAAAAAAAAAAAAAX/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFQEBAQAAAAAAAAAAAAAAAAAABQf/xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIRAxEAPwCEADWR/9k=");
+            "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAACAAIDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAX/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFQEBAQAAAAAAAAAAAAAAAAAABQf/xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIRAxEAPwCEADWR/9k=");
         var webp = Convert.FromBase64String("UklGRjwAAABXRUJQVlA4IDAAAADQAQCdASoCAAIAAUAmJaACdLoB+AADsAD+7nZ//izkYjs83/5aF8tC+Whf8rQAAAA=");
         var draft = Guid.NewGuid();
         var largeImage = PadPng();
@@ -77,7 +75,7 @@ internal static class ChatImageUploadScenario
             => peer.CallAsync(path, new { action = "status", id, destinationId, destinationKind }, expected, token);
     }
 
-    internal static async Task VerifyGatewayAsync(Peer follower, Peer leader, string gatewayOrigin)
+    internal static async Task<(string Path, Guid Thread, Guid Image, string Token)> VerifyGatewayAsync(Peer follower, Peer leader, string gatewayOrigin)
     {
         var company = (await leader.CallAsync("/companies", new { name = "Gateway image transport" })).Id();
         var checkout = await leader.MakeRepositoryAsync("gateway-image-company");
@@ -107,7 +105,13 @@ internal static class ChatImageUploadScenario
         var ready = await follower.CallAsync(path, new { action = "status", id, destinationId = thread, destinationKind = "thread" },
             token: token, origin: gatewayOrigin);
         Check(Ready(ready), "The full image is staged at the leader.");
+        await follower.CallAsync($"{chats}/{thread:D}", new
+        {
+            operationId = Guid.NewGuid(), body = "Transferred image", attachmentIds = new[] { id }
+        }, token: token, origin: gatewayOrigin);
+        var post = (await leader.CallAsync($"{chats}/{thread:D}")).Records("posts").Single();
         Console.WriteLine("PASS: 10 MB staged image resumes across follower forwarding and public gateway ingress.");
+        return (chats + "/images", thread, post.Records("images").Single().Id(), token);
     }
 
     private static bool Ready(JsonElement upload) => upload.GetProperty("ready").GetBoolean();

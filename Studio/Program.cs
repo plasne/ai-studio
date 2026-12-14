@@ -86,7 +86,7 @@ app.Use(async (context, next) =>
     var response = context.Response;
     response.Headers["X-Content-Type-Options"] = "nosniff";
     response.Headers["Referrer-Policy"] = "no-referrer";
-    response.Headers["Content-Security-Policy"] = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'";
+    response.Headers["Content-Security-Policy"] = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'";
     try
     {
         await next(context);

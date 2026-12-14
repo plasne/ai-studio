@@ -11,7 +11,7 @@ internal static class ChatImageUploads
 {
     internal const int MaxFiles = 4;
     internal const int MaxBytes = 10_000_000;
-    private const int ChunkBytes = 2_000_000;
+    internal const int ChunkBytes = 2_000_000;
     private const int EncodedChunkLength = ((ChunkBytes + 2) / 3) * 4;
 
     internal sealed record Destination(Guid Id, string Kind);

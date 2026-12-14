@@ -1,11 +1,13 @@
+import { chatImages } from './chat-images.js';
+
 const endpoint = '/first-message';
 const chatViews = ['inbox', 'chat'];
 const escapePattern = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const blank = () => ({ id: crypto.randomUUID(), people: [], agents: [], asks: [], title: '', body: '', mentions: {} });
 
 export class FirstMessage {
-  constructor({ scope, request, navigate, escape, render }) {
-    Object.assign(this, { key: `ai-studio-chat-first:${scope}`, request, navigate, escape, render });
+  constructor({ scope, imageScope, request, navigate, escape, render }) {
+    Object.assign(this, { key: `ai-studio-chat-first:${scope}`, request, navigate, escape, render, imageScope });
     this.drafts = [];
     this.sending = new Set();
     try {
@@ -53,7 +55,12 @@ export class FirstMessage {
     this.form = null;
   }
 
+  images(draft = this.active) {
+    return chatImages(this.imageScope, draft.id, 'draft', this.request);
+  }
+
   discard(draft) {
+    void this.images(draft).clear();
     this.drafts = this.drafts.filter(item => item !== draft);
     try {
       localStorage.removeItem(`${this.key}:${draft.id}`);
@@ -108,6 +115,8 @@ export class FirstMessage {
         <div data-first="mentions"></div>
         <div data-first="asks"></div>
       </fieldset>
+      <div data-first="images"></div>
+      <div data-first="image-review" aria-live="polite"></div>
       <div data-first="review"></div>
       <p class="form-error" data-first="error" role="alert" hidden></p>
       <p class="subtext" data-first="status" role="status"></p>
@@ -216,6 +225,14 @@ export class FirstMessage {
         this.edited();
         break;
       }
+      case 'text-only':
+        void this.send(draft, true);
+        break;
+      case 'image-edit':
+        draft.editingImages = true;
+        this.update();
+        this.form.elements.body.focus();
+        break;
       case 'edit':
         delete draft.review;
         this.edited();
@@ -227,6 +244,9 @@ export class FirstMessage {
   edited() {
     delete this.active.error;
     delete this.active.review;
+    delete this.active.attachmentReview;
+    delete this.active.editingImages;
+    delete this.active.confirmTextOnly;
     this.save();
     this.update();
   }
@@ -257,11 +277,21 @@ export class FirstMessage {
     const available = draft.review ? new Set(draft.review.available) : new Set(agents.filter(agent => agent.canReply).map(agent => agent.id));
     const query = form.elements.query.value.toLowerCase();
     const eligible = all.filter(member => member.kind === 'people' || member.canReply || draft.agents.includes(member.id));
-    const needed = !selected.length ? 'Choose at least one other participant.' : !draft.body.trim() ? 'Enter a message.' :
+    const images = this.images(draft);
+    const imageIds = images.ids;
+    const unsupported = draft.attachmentReview?.unsupported ?? agents.filter(agent =>
+      requested.has(agent.id) && !agent.canReceiveImages).map(agent => agent.id);
+    const capable = draft.attachmentReview?.capable ?? agents.filter(agent =>
+      requested.has(agent.id) && agent.canReceiveImages).map(agent => agent.id);
+    const needed = !selected.length ? 'Choose at least one other participant.' :
+      !draft.body.trim() && !imageIds.length ? 'Enter a message or add an image.' :
       tokens.some(token => !token.choice) ? 'Resolve mentions or use plain text.' : '';
     const busy = this.sending.has(draft);
     const locked = busy || Boolean(draft.operation || draft.review);
     form.querySelector('fieldset').disabled = locked;
+    images.mount(form.querySelector('[data-first=images]'), form, () => {
+      if (this.active === draft) this.update();
+    }, locked);
     const focused = document.activeElement;
     const retained = form.contains(focused) && focused.matches('[data-first] input, [data-first] select')
       ? { name: focused.name, value: focused.value, mention: focused.dataset.mention } : null;
@@ -304,6 +334,13 @@ export class FirstMessage {
         `<p>${escape(this.label(agent))} · Reply unavailable</p>`).join('')}
       ${tokens.some(token => token.choice?.kind === 'agents') ? '<p class="subtext">Remove a mention to remove its reply request.</p>' : ''}
       </fieldset>`);
+    set('image-review', imageIds.length && !draft.editingImages ? agents
+      .filter(agent => unsupported.includes(agent.id) || capable.includes(agent.id))
+      .map(agent => `<p>${escape(this.label(agent))} ${unsupported.includes(agent.id)
+        ? 'can receive text only.' : 'can receive images.'}</p>`).join('') +
+      (unsupported.length && draft.body.trim() && !needed && !busy && !draft.operation
+        ? `<button class="button" type="button" data-command="image-edit">Keep editing</button>
+           <button class="button" type="button" data-command="text-only">Send text only</button>` : '') : '');
     set('review', draft.review ? `<p role="alert">Reply availability changed. Review the revised requests before sending.</p>
       <button class="button" type="button" data-command="edit">Keep editing</button>` : '');
     const error = form.querySelector('[data-first=error]');
@@ -316,7 +353,8 @@ export class FirstMessage {
     if (status.textContent !== statusText) status.textContent = statusText;
     const send = form.querySelector('[type=submit]');
     send.textContent = draft.operation ? 'Retry delivery' : draft.review ? 'Confirm and send' : draft.error ? 'Retry' : 'Send';
-    send.disabled = busy || Boolean(needed && !draft.operation);
+    send.disabled = busy || (!draft.operation && Boolean(needed || !images.ready ||
+      imageIds.length && unsupported.length && !draft.confirmTextOnly));
     form.querySelector('[data-command=discard]').disabled = Boolean(draft.operation);
     if (retained && !focused.isConnected) {
       [...form.querySelectorAll('[data-first] input, [data-first] select')].find(input => retained.mention
@@ -325,14 +363,18 @@ export class FirstMessage {
     }
   }
 
-  async send(draft) {
+  async send(draft, textOnly = false) {
     if (this.sending.has(draft)) return;
     const retry = Boolean(draft.operation);
+    textOnly ||= Boolean(draft.confirmTextOnly);
+    if (!retry && (textOnly ? !draft.body.trim() : this.form?.querySelector('[type=submit]').disabled)) return;
     if (!retry) {
+      if (textOnly) draft.confirmTextOnly = true;
       const selected = this.members().filter(member => [...draft.people, ...draft.agents].includes(member.id));
       const mentions = Object.fromEntries(this.mentions(selected, draft.body, draft.mentions).map(token => [token.name, token.choice?.id]));
       draft.operation = { operationId: crypto.randomUUID(), title: draft.title, body: draft.body, people: draft.people,
-        agents: draft.agents, askAgents: draft.asks, mentions, confirmedUnavailable: draft.review?.unavailable ?? [] };
+        agents: draft.agents, askAgents: draft.asks, mentions, confirmedUnavailable: draft.review?.unavailable ?? [],
+        draftId: draft.id, attachmentIds: textOnly ? [] : this.images(draft).ids };
     }
     this.sending.add(draft);
     draft.checking = retry;
@@ -369,6 +411,10 @@ export class FirstMessage {
       const active = this.active === draft;
       if (active) this.close();
       this.navigate(result.delivery.id, active);
+    } else if (result.attachmentReview) {
+      delete draft.operation;
+      draft.attachmentReview = result.attachmentReview;
+      delete draft.editingImages;
     } else if (result.replyReview) {
       delete draft.operation;
       draft.review = result.replyReview;

@@ -89,6 +89,13 @@ internal sealed partial class ChatApi(NpgsqlDataSource database)
                 Require(isOperator, 403, "Only the operator can add people.");
                 result = await AddPersonAsync(conn, tx, company, body, ct);
             }
+            else if (parts[3] == "images")
+            {
+                var thread = Id(body.Property("threadId").Optional(), "Chat");
+                await RequireMemberAsync(conn, tx, company, thread, identity, false, ct);
+                result = await ChatPostImages.ReadAsync(conn, tx, Id(body.Property("id").Optional(), "Image"),
+                    ChatPostImages.Offset(body), thread, null, ct);
+            }
             else if (parts[3] == "image-uploads")
             {
                 var destination = ChatImageUploads.ReadDestination(body);
@@ -128,11 +135,13 @@ internal sealed partial class ChatApi(NpgsqlDataSource database)
         agents = await ManyAsync(conn, null, $"""
             SELECT a.id,a.name,EXISTS (SELECT 1 FROM agent_chat_routes cr
               JOIN runners r ON r.id=cr.runner_id AND r.revoked_at IS NULL
-              WHERE cr.id=a.id AND {HasConversationProfile}) AS can_reply
+              WHERE cr.id=a.id AND {HasConversationProfile}) AS can_reply,
+              EXISTS (SELECT 1 FROM agent_chat_routes cr JOIN runners r ON r.id=cr.runner_id AND r.revoked_at IS NULL
+                WHERE cr.id=a.id AND {ChatPostImages.HasImageProfile}) AS can_receive_images
             FROM agents a WHERE a.company_id=$1 AND NOT a.execution_worker ORDER BY a.name
             """, [company], ct),
         threads = await ManyAsync(conn, null, """
-            SELECT t.id,t.title,t.updated_at,left(p.body,140) AS preview FROM chat_threads t
+            SELECT t.id,t.title,t.updated_at,CASE WHEN p.body='' THEN 'Image' ELSE left(p.body,140) END AS preview FROM chat_threads t
             JOIN chat_members m ON m.thread_id=t.id AND m.kind='human' AND m.participant=$2
             LEFT JOIN LATERAL (SELECT body FROM chat_posts WHERE thread_id=t.id ORDER BY created_at DESC,id DESC LIMIT 1) p ON true
             WHERE t.company_id=$1 ORDER BY t.updated_at DESC,t.id
@@ -158,10 +167,11 @@ internal sealed partial class ChatApi(NpgsqlDataSource database)
             chat,
             posts = rows.Take(PageSize).Reverse().ToArray(),
             older = rows.Count > PageSize ? rows[PageSize - 1]["id"] : null,
-            members = await ManyAsync(conn, null, """
+            members = await ManyAsync(conn, null, $"""
                 SELECT m.kind,m.participant AS id,
                   CASE WHEN m.participant='operator' THEN 'Operator' ELSE COALESCE(p.name,a.name,'Former participant') END AS name,
-                  (r.id IS NOT NULL) AS can_reply
+                  (r.id IS NOT NULL) AS can_reply,
+                  (r.id IS NOT NULL AND {ChatPostImages.HasImageProfile}) AS can_receive_images
                 FROM chat_members m LEFT JOIN activity_people p ON m.kind='human' AND p.id::text=m.participant
                 LEFT JOIN agents a ON m.kind='agent' AND a.id::text=m.participant
                 LEFT JOIN agent_chat_routes cr ON cr.id=a.id LEFT JOIN runners r ON cr.runner_id=r.id AND r.revoked_at IS NULL
@@ -178,7 +188,10 @@ internal sealed partial class ChatApi(NpgsqlDataSource database)
 
     private static Task<List<Dictionary<string, object?>>> ReadPostsAsync(NpgsqlConnection conn, NpgsqlTransaction? tx,
         Guid thread, Guid? before, CancellationToken ct, string? actor = null) => ManyAsync(conn, tx, """
-        SELECT p.id,p.kind,p.author,p.author_name,p.body,p.created_at,r.operation_id
+        SELECT p.id,p.kind,p.author,p.author_name,p.body,p.created_at,r.operation_id,
+          COALESCE((SELECT jsonb_agg(jsonb_build_object('id',i.id,'fileName',i.file_name,
+              'contentType',i.content_type,'byteCount',i.byte_count) ORDER BY i.position)
+            FROM chat_post_images i WHERE i.post_id=p.id),'[]') AS images
         FROM chat_posts p LEFT JOIN chat_post_receipts r ON r.post_id=p.id AND r.actor=$4::text
         WHERE p.thread_id=$1 AND (
           $2::uuid IS NULL OR (p.created_at,p.id)<(SELECT created_at,id FROM chat_posts WHERE thread_id=$1 AND id=$2))
@@ -213,14 +226,21 @@ internal sealed partial class ChatApi(NpgsqlDataSource database)
     private static async Task<object> SendAsync(NpgsqlConnection conn, NpgsqlTransaction tx, Guid company, Guid thread, Identity identity,
         JsonElement body, CancellationToken ct)
     {
-        var message = body.Property("body").Text("Message", 20000);
+        var attachmentIds = ChatPostImages.AttachmentIds(body);
+        var message = body.Property("body").Text("Message", 20000, required: attachmentIds.Length == 0);
+        Require(attachmentIds.Length == 0 || body.Property("operationId").ValueKind == JsonValueKind.String,
+            400, "An operation ID is required to send images.");
+        var mentions = ReadMentionSelections(body);
+        var resolveMentions = attachmentIds.Length != 0 || mentions.Count != 0;
         Guid? operation = null;
         string? fingerprint = null;
         if (body.Property("operationId").ValueKind != JsonValueKind.Undefined)
         {
             operation = Id(body.Property("operationId").Optional(), "Operation");
             var asks = Members(body, "askAgents").Select(value => Id(value, "Agent")).Distinct().Order().ToArray();
-            fingerprint = Digest(JsonSerializer.Serialize(new { thread, message, asks }));
+            fingerprint = Digest(resolveMentions
+                ? JsonSerializer.Serialize(new { thread, message, asks, attachmentIds, mentions })
+                : JsonSerializer.Serialize(new { thread, message, asks }));
             await ExecuteAsync(conn, tx, "SELECT pg_advisory_xact_lock(hashtextextended($1,0))",
                 [$"chat-post:{company:D}:{identity.Id}:{operation:D}"], ct);
             var receipt = await ReadPostReceiptAsync(conn, tx, company, identity.Id, operation.Value, ct);
@@ -230,8 +250,13 @@ internal sealed partial class ChatApi(NpgsqlDataSource database)
                 return new { id = receipt.GuidValue("postId") };
             }
         }
+        var (wake, replies) = await PlanRepliesAsync(conn, tx, thread, message, body, null, true, ct,
+            resolveMentions ? identity.Id : null);
+        var attachmentReview = await ChatPostImages.ReviewAsync(conn, tx, replies, attachmentIds, ct);
+        if (attachmentReview is not null) return new { attachmentReview };
         var post = await AddPostAsync(conn, tx, thread, "human", identity.Id, identity.Name, message, ct);
-        await QueueRepliesAsync(conn, tx, thread, post, message, body, null, ct);
+        await ChatPostImages.CommitAsync(conn, tx, company, identity.Id, new(thread, "thread"), attachmentIds, post, ct);
+        await QueueTurnsAsync(conn, tx, thread, post, wake, replies, ct);
         if (operation.HasValue)
             await ExecuteAsync(conn, tx, """
                 INSERT INTO chat_post_receipts(company_id,actor,operation_id,fingerprint,thread_id,post_id)
@@ -242,6 +267,14 @@ internal sealed partial class ChatApi(NpgsqlDataSource database)
 
     private static async Task QueueRepliesAsync(NpgsqlConnection conn, NpgsqlTransaction tx, Guid thread, Guid post,
         string message, JsonElement body, Guid? senderAgent, CancellationToken ct, bool requestMentionReplies = true)
+    {
+        var (wake, replies) = await PlanRepliesAsync(conn, tx, thread, message, body, senderAgent, requestMentionReplies, ct);
+        await QueueTurnsAsync(conn, tx, thread, post, wake, replies, ct);
+    }
+
+    private static async Task<(Guid[] Wake, Guid[] Replies)> PlanRepliesAsync(NpgsqlConnection conn, NpgsqlTransaction tx,
+        Guid thread, string message, JsonElement body, Guid? senderAgent, bool requestMentionReplies, CancellationToken ct,
+        string? attachmentAuthor = null)
     {
         var members = await ManyAsync(conn, tx, """
             SELECT m.kind,m.participant,CASE WHEN m.participant='operator' THEN 'Operator' ELSE COALESCE(p.name,a.name) END AS name
@@ -255,6 +288,14 @@ internal sealed partial class ChatApi(NpgsqlDataSource database)
         var mentioned = MatchNames(members, message);
         var mentionedAgents = members.Where(member => member.TextValue("kind") == "agent" &&
             mentioned.Contains(member.TextValue("name") ?? "")).Select(member => Id(member.TextValue("participant"), "Agent"));
+        if (attachmentAuthor is not null)
+        {
+            var candidates = members.Where(member => member.TextValue("participant") != attachmentAuthor && member.TextValue("name") is not null)
+                .Select(member => new Participant(member.TextValue("participant")!, member.TextValue("name")!, member.TextValue("kind") == "agent")).ToArray();
+            var resolved = ResolveFirstMessageMentions(candidates, message, ReadMentionSelections(body));
+            mentioned = resolved.Select(member => member.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            mentionedAgents = resolved.Where(member => member.IsAgent).Select(member => Id(member.Id));
+        }
         var addressed = explicitReplies.Concat(mentionedAgents).ToHashSet();
         var explicitlyAddressed = mentioned.Count > 0 || explicitReplies.Length > 0 ||
             Regex.IsMatch(message, @"(?<!\S)@[\p{L}\p{N}]", RegexOptions.CultureInvariant);
@@ -263,7 +304,7 @@ internal sealed partial class ChatApi(NpgsqlDataSource database)
         var replies = requestMentionReplies
             ? wake.Where(agent => addressed.Contains(agent) || directHumanChat).ToArray()
             : [];
-        await QueueTurnsAsync(conn, tx, thread, post, wake, replies, ct);
+        return (wake, replies);
     }
 
     private static async Task QueueTurnsAsync(NpgsqlConnection conn, NpgsqlTransaction tx, Guid thread, Guid post,

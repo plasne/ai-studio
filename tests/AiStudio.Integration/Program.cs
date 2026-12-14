@@ -28,6 +28,19 @@ await first.StartAsync(testProviderPath: chatsOnly ? first.TestProviderPath : nu
 if (chatsOnly)
 {
     await FirstMessageScenario.RunAsync(first);
+    await ChatImageDeliveryScenario.RunAsync(first);
+    if (Environment.GetEnvironmentVariable("STUDIO_TEST_IMAGE_BROWSER") == "1")
+    {
+        var browser = new ProcessStartInfo("node", [Path.Combine(projectRoot, "tests", "chat-images.cjs")])
+            { UseShellExecute = false, WorkingDirectory = projectRoot };
+        browser.Environment["STUDIO_ORIGIN"] = first.Origin;
+        browser.Environment["STUDIO_TEST_TOKEN"] = adminToken;
+        browser.Environment["STUDIO_TEST_ASSEMBLY"] = appAssembly;
+        using var process = Process.Start(browser) ?? throw new InvalidOperationException("Could not launch image browser test.");
+        await process.WaitForExitAsync();
+        Check(process.ExitCode == 0, "Chat image browser verification failed.");
+    }
+
     await ChatScenario.RunAsync(first, verifyBackgroundTools: true);
     return;
 }
@@ -362,7 +375,7 @@ try
         return state.Text("masterOrigin").StartsWith(gatewayOrigin + "/peers/", StringComparison.Ordinal) &&
             master.Records("work").Any(item => item.Id() == gatewayDraft.Id()) ? master : default;
     });
-    await ChatImageUploadScenario.VerifyGatewayAsync(first, second, gatewayOrigin);
+    var gatewayImage = await ChatImageUploadScenario.VerifyGatewayAsync(first, second, gatewayOrigin);
     await VerifyConversationAsync(second, companyPath, roleId, "Can the follower answer through the gateway?",
         expectedWorkCount: (await second.CallAsync(companyPath)).Records("work").Count());
     var movedThroughGateway = await first.CallAsync("/sync/promote", new { });
@@ -376,6 +389,14 @@ try
         var body = await response.Content.ReadFromJsonAsync<JsonElement>();
         return body.Id("nodeId") == initialMaster.Id("nodeId") ? body : default;
     });
+    var recoveredImage = await first.CallAsync(gatewayImage.Path, new
+    {
+        id = gatewayImage.Image, threadId = gatewayImage.Thread, offset = 8_000_000
+    }, origin: gatewayOrigin, token: gatewayImage.Token);
+    Check(recoveredImage.GetProperty("byteCount").GetInt32() == 10_000_000 &&
+        System.Buffers.Text.Base64Url.DecodeFromChars(recoveredImage.Text("data")).Length == 2_000_000,
+        "The new master serves the committed image after a gateway handoff.");
+    Console.WriteLine("PASS: Committed image bytes survive gateway master transfer.");
     await ActivitiesScenario.RunAsync(first, second, gatewayOrigin);
 }
 catch

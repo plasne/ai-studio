@@ -202,6 +202,10 @@ public sealed partial class Cluster : IAsyncDisposable
             case "operations":
                 var operations = ReadOperations(Property(body, "operations"));
                 return new ReceiptReply(await MasterWriteAsync(() => _store.ApplyOperationsAsync(operations, ct)));
+            case "chat-image":
+                await using (var connection = await _database.OpenConnectionAsync(ct))
+                    return await ChatPostImages.ReadAsync(connection, null, ReadGuid(body, "id", "Image"),
+                        ChatPostImages.Offset(body), null, null, ct);
             case "runner":
                 var nodeId = ReadGuid(body, "nodeId", "Node");
                 var companyId = ReadGuid(body, "companyId", "Company");

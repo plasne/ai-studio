@@ -507,3 +507,18 @@ CREATE TRIGGER studio_chat_reply_event
   BEFORE UPDATE OF status,reply_attempt,reply_partial,final_chat_post_id,reply_failure ON conversation_turns
   FOR EACH ROW WHEN (NEW.chat_thread_id IS NOT NULL AND (NEW.chat_reply_requested OR NEW.tool_job_id IS NOT NULL))
   EXECUTE FUNCTION studio_capture_chat_reply();
+
+-- The metadata follows Chat history snapshots. The data is copied in bounded chunks.
+CREATE TABLE IF NOT EXISTS chat_post_images (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  post_id uuid NOT NULL REFERENCES chat_posts ON DELETE CASCADE,
+  position integer NOT NULL CHECK (position BETWEEN 1 AND 4),
+  file_name text NOT NULL,
+  content_type text NOT NULL,
+  byte_count integer NOT NULL CHECK (byte_count BETWEEN 1 AND 10000000),
+  UNIQUE(post_id,position)
+);
+CREATE TABLE IF NOT EXISTS chat_image_contents (
+  id uuid PRIMARY KEY,
+  contents bytea NOT NULL CHECK (octet_length(contents) BETWEEN 1 AND 10000000)
+);

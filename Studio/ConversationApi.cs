@@ -82,6 +82,10 @@ internal static class ConversationApi
             group["agent"] = agent;
             group["replyRequested"] = next["chatReplyRequested"] is true;
             group["streamReply"] = group["replyRequested"];
+            if (group["replyRequested"] is true)
+                group["images"] = await ManyAsync(conn, tx, """
+                    SELECT id,file_name,content_type,byte_count FROM chat_post_images WHERE post_id=$1 ORDER BY position
+                    """, [next["chatPostId"]], ct);
             group["threadTitle"] = (await OneAsync(conn, tx, "SELECT title FROM chat_threads WHERE id=$1", [thread], ct))!.TextValue("title");
             group["messages"] = await ManyAsync(conn, tx, """
                 SELECT kind AS from_type,author_name AS from_name,body,is_prompt FROM (
@@ -180,6 +184,12 @@ internal static class ConversationApi
         {
             await ExecuteAsync(conn, tx, "UPDATE conversation_turns SET lease_until=now()+interval '45 seconds' WHERE id=$1", [id], ct);
             return new { cancelRequested = false };
+        }
+        if (action == "image")
+        {
+            Require(turn["chatReplyRequested"] is true && turn["chatPostId"] is Guid, 404, "Image not found.");
+            return await ChatPostImages.ReadAsync(conn, tx, Id(body.Property("id").Optional(), "Image"),
+                ChatPostImages.Offset(body), null, turn.GuidValue("chatPostId"), ct);
         }
         if (action == "reply")
             return await ChatReplies.PublishAsync(conn, tx, id, turn, body, ct);
