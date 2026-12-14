@@ -5,15 +5,19 @@ using static AiStudio.Sql;
 
 namespace AiStudio;
 
-internal sealed class ConversationJobs(NpgsqlDataSource database, IWorkTracker tracker)
+internal sealed class ConversationJobs(NpgsqlDataSource database, IWorkTracker tracker, IssueBrowser issueBrowser, PullRequestWatches pullRequests, IPullRequestTracker publicationTracker)
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+    private static readonly string[] BackgroundReads =
+        ["issues", "issue_read", RepositorySourceRequest.Action, "pr_list", "pr_read", PullRequestChanges.Files, PullRequestChanges.FileRead];
+    private sealed record WorkerSource(TrackedIssue? Issue, string? Alias);
+    private sealed record WatchSource(PullRequestWatches.Observation Observation, string Alias);
 
     public static async Task<object> ToolAsync(NpgsqlConnection conn, NpgsqlTransaction tx, Guid turnId, Guid lease,
         string action, JsonElement body, CancellationToken ct)
     {
         var turn = await OneAsync(conn, tx, """
-            SELECT c.agent_id,a.company_id,COALESCE(j.origin_turn_id,c.id) AS origin_turn_id
+            SELECT c.agent_id,c.runner_id,c.profile_id,a.company_id,c.chat_thread_id,COALESCE(j.origin_turn_id,c.id) AS origin_turn_id
             FROM conversation_turns c JOIN agents a ON a.id=c.agent_id
             LEFT JOIN conversation_jobs j ON j.id=c.tool_job_id
             WHERE c.id=$1 AND c.lease_token=$2 AND c.status='running' AND c.lease_until>now() AND NOT a.execution_worker
@@ -21,22 +25,106 @@ internal sealed class ConversationJobs(NpgsqlDataSource database, IWorkTracker t
             """, [turnId, lease], ct) ?? throw new ApiError(409, "The conversation lease is no longer valid.");
 
         Require(body.GetRawText().Length <= 65000, 400, "The operation arguments are too large.");
+        if (action is "model_options" or "model_select")
+            return await ModelPreferenceTool.ExecuteAsync(conn, tx, turn.GuidValue("agentId"), turn.GuidValue("runnerId"),
+                turn.TextValue("profileId")!, action, body, ct, conversation: true);
+        if (action == "work_status")
+            return await WorkStatusAsync(conn, tx, turn.GuidValue("companyId"), turn.GuidValue("agentId"), body, ct);
         if (action == "worker_roles")
             return new { roles = await Organization.WorkerRolesAsync(conn, tx, turn.GuidValue("companyId"), turn.GuidValue("agentId"), ct) };
-        if (action is "chat_directory" or "chat_list" or "chat_read" or "chat_start" or "chat_send")
-            return await ChatApi.AgentToolAsync(conn, tx, turn.GuidValue("companyId"), turn.GuidValue("agentId"), action, body, ct);
-
-        if (action is "issue_create" or "issue_update" or "start_subagent")
+        if (action is "company_directory" or "chat_directory")
+            return await Organization.DirectoryAsync(conn, tx, turn.GuidValue("companyId"), ct);
+        if (action is "chat_list" or "chat_read" or "chat_start" or "chat_send")
         {
-            Require(await OneAsync(conn, tx, """
-                SELECT origin.id FROM conversation_turns origin WHERE origin.id=$1 AND (
-                    EXISTS (SELECT 1 FROM chat_posts p WHERE p.id=origin.chat_post_id AND p.kind='human' AND p.author='operator')
-                    OR origin.chat_thread_id IS NULL AND EXISTS (
-                        SELECT 1 FROM messages m WHERE m.id=ANY(origin.message_ids) AND m.from_type='human' AND m.from_id='operator'
-                    )
-                )
-                """, [turn["originTurnId"]], ct) is not null, 403, "An operator request is required to create or update issues or start work.");
+            var result = await ChatApi.AgentToolAsync(conn, tx, turn.GuidValue("companyId"), turn.GuidValue("agentId"), action, body, ct);
+            // Unlike queued tools, these synchronous writes have no retry key.
+            if (turn["chatThreadId"] is Guid && (action is "chat_start" or "chat_send"))
+                await ExecuteAsync(conn, tx, "UPDATE conversation_turns SET reply_retry_blocked=true WHERE id=$1", [turnId], ct);
+            return result;
         }
+
+        if (action == WorkDelegation.Action)
+        {
+            Require(body.Property("reviewRevisionWorkId").ValueKind == JsonValueKind.Undefined, 400,
+                "Revision authorization comes from the review thread.");
+            var employee = body.Property("agentId").OptionalId("Employee");
+            var role = body.Property("roleId").OptionalId("Worker role");
+            Require((employee is null) != (role is null), 400, "Choose one standing employee or temporary worker role.");
+            if (role is not null)
+            {
+                var arguments = body.EnumerateObject().ToDictionary(property => property.Name, property => (object?)property.Value);
+                arguments.TryAdd("title", $"Work on issue #{Number(body)}");
+                arguments.TryAdd("notifyOnFinish", true);
+                body = JsonSerializer.SerializeToElement(arguments, Json);
+                action = "start_subagent";
+            }
+        }
+
+        if (action is "issue_create" or "issue_update" or "start_subagent" or PullRequestPublication.Action or WorkDelegation.Action or PullRequestChanges.Review or PullRequestChanges.Merge or WorkContinuation.Action)
+        {
+            var operatorRequest = await IsOperatorRequestAsync(conn, tx, turn.GuidValue("originTurnId"), ct);
+            if (action == PullRequestChanges.Merge)
+            {
+                Require(operatorRequest, 403, "Use an authorized operator request to merge a pull request.");
+                _ = Repository(body);
+                _ = Number(body);
+                _ = PullRequestChanges.Head(body.Property("headCommit"));
+                return await EnqueueAsync(conn, tx, turn.GuidValue("originTurnId"), action, body, ct);
+            }
+            if (action == WorkContinuation.Action)
+            {
+                _ = Repository(body);
+                _ = Number(body);
+                _ = body.Property("objective").Text("Remaining work", 4500);
+                if (!operatorRequest)
+                {
+                    var scope = await WorkDelegation.LoadAsync(conn, tx, turn.GuidValue("originTurnId"), turn.GuidValue("agentId"), ct);
+                    Require(scope is not null && scope["canAct"] is true &&
+                        WorkDelegation.Authorizes(scope.JsonValue("scope"), "start_subagent", body), 403,
+                        "Continue from an operator request or your authorized handoff for this issue.");
+                }
+                return await EnqueueAsync(conn, tx, turn.GuidValue("originTurnId"), action, body, ct);
+            }
+            if (action == PullRequestChanges.Review)
+            {
+                var repository = Repository(body);
+                var number = Number(body);
+                _ = PullRequestChanges.Head(body.Property("headCommit"));
+                _ = PullRequestChanges.ReviewEvent(body);
+                _ = body.Property("body").Text("Review body", 8000);
+                Require(operatorRequest || await PullRequestChanges.IsReviewerAsync(conn, tx, turn.GuidValue("originTurnId"),
+                    turn.GuidValue("companyId"), turn.GuidValue("agentId"), repository, number, ct),
+                    403, "Use an operator request or the AI Studio review thread assigned to you for this pull request.");
+                return await EnqueueAsync(conn, tx, turn.GuidValue("originTurnId"), action, body, ct);
+            }
+            if (action == WorkDelegation.Action)
+            {
+                _ = body.Property("agentId").OptionalId("Employee") ?? throw new ApiError(400, "Choose a standing agent.");
+                _ = Repository(body);
+                _ = Number(body);
+                _ = body.Property("objective").Text("Objective", 4500);
+                _ = body.Property("context").Text("Selected context", 6000, false);
+                if (!operatorRequest)
+                {
+                    var revisionWork = await WorkDelegation.ReviewRevisionWorkAsync(conn, tx, turn, body, ct)
+                        ?? throw new ApiError(403, "Use an operator request to delegate work, or return revisions on the linked issue to its owner from the PR review thread.");
+                    var arguments = body.EnumerateObject().ToDictionary(p => p.Name, p => (object?)p.Value);
+                    arguments.Add("reviewRevisionWorkId", revisionWork);
+                    body = JsonSerializer.SerializeToElement(arguments, Json);
+                }
+                return await EnqueueAsync(conn, tx, turn.GuidValue("originTurnId"), action, body, ct);
+            }
+            if (!operatorRequest)
+            {
+                var delegation = await WorkDelegation.LoadAsync(conn, tx, turn.GuidValue("originTurnId"), turn.GuidValue("agentId"), ct);
+                Require(delegation is not null && delegation["canAct"] is true &&
+                    WorkDelegation.Authorizes(delegation.JsonValue("scope"), action, body),
+                    403, "Use an operator request or a work handoff for this linked issue.");
+            }
+        }
+
+        if (action == "pr_unwatch")
+            return await PullRequestWatches.StopAsync(conn, tx, turnId, Id(body.Property("watchId").Text("PR watch ID")), ct);
 
         // Validate operation shape before accepting it. The worker checks current repository and run permissions.
         switch (action)
@@ -48,9 +136,44 @@ internal sealed class ConversationJobs(NpgsqlDataSource database, IWorkTracker t
                 _ = Repository(body);
                 _ = Number(body);
                 break;
+            case RepositorySourceRequest.Action:
+                _ = Repository(body);
+                _ = RepositorySourceRequest.Parse(body);
+                break;
+            case PullRequestPublication.Action:
+                Require(body.Property("workerId").ValueKind == JsonValueKind.Undefined &&
+                    body.Property("runId").ValueKind == JsonValueKind.Undefined &&
+                    body.Property("authorId").ValueKind == JsonValueKind.Undefined &&
+                    body.Property("ownerId").ValueKind == JsonValueKind.Undefined, 400, "Worker and run identity come from the execution run.");
+                await PullRequestPublication.ValidateReviewerAsync(conn, tx, turn.GuidValue("companyId"), PullRequestPublication.Parse(body), ct);
+                break;
+            case PullRequestChanges.Files:
+                _ = Repository(body);
+                _ = Number(body);
+                var page = PullRequestChanges.Integer(body.Property("page"), "page", 1,
+                    PullRequestChanges.MaximumFiles / PullRequestChanges.PageSize, 1);
+                _ = PullRequestChanges.Head(body.Property("headCommit"), required: page > 1);
+                break;
+            case PullRequestChanges.FileRead:
+                _ = Repository(body);
+                _ = Number(body);
+                _ = PullRequestChanges.ReadFileSelection(body);
+                break;
+            case "pr_list":
+                _ = Repository(body);
+                _ = PullRequestFilter(body);
+                break;
+            case "pr_read":
+            case "pr_watch":
+                _ = Repository(body);
+                _ = Number(body);
+                if (action == "pr_read") _ = PullRequestWatches.ReadCursor(body.Property("cursor"));
+                else _ = PullRequestWatches.Interval(body);
+                break;
             case "issue_create":
                 _ = Repository(body);
                 _ = IssueFields(body, create: true);
+                _ = body.Property("workKey").Text("Work key", 120, false);
                 break;
             case "issue_update":
                 _ = Repository(body);
@@ -73,14 +196,63 @@ internal sealed class ConversationJobs(NpgsqlDataSource database, IWorkTracker t
             default: throw new ApiError(404, "Conversation tool not found.");
         }
 
-        var origin = turn.GuidValue("originTurnId");
+        return await EnqueueAsync(conn, tx, turn.GuidValue("originTurnId"), action, body, ct);
+    }
+
+    internal static async Task<bool> IsOperatorRequestAsync(NpgsqlConnection conn, NpgsqlTransaction tx, Guid origin, CancellationToken ct) =>
+        await OneAsync(conn, tx, """
+            SELECT origin.id FROM conversation_turns origin WHERE origin.id=$1 AND (
+                EXISTS (SELECT 1 FROM chat_posts p WHERE p.id=origin.chat_post_id AND p.kind='human' AND p.author='operator')
+                OR origin.chat_thread_id IS NULL AND EXISTS (
+                    SELECT 1 FROM messages m WHERE m.id=ANY(origin.message_ids) AND m.from_type='human' AND m.from_id='operator'
+                )
+            )
+            """, [origin], ct) is not null;
+
+    internal static async Task<object> QueueWorkerPublicationAsync(NpgsqlConnection conn, NpgsqlTransaction tx,
+        Dictionary<string, object?> run, Dictionary<string, object?> work, Guid worker, JsonElement body, CancellationToken ct)
+    {
+        Require(body.GetRawText().Length <= 65000, 400, "The operation arguments are too large.");
+        var alias = work.TextValue("repository");
+        Require(!string.IsNullOrEmpty(alias), 409, "The run needs a linked work repository.");
+        Require(body.Property("repository").ValueKind == JsonValueKind.Undefined, 400, "The execution run supplies the repository.");
+        var request = PullRequestPublication.Parse(body, alias);
+        await PullRequestPublication.ValidateReviewerAsync(conn, tx, work.GuidValue("companyId"), request, ct);
+        var origin = await OneAsync(conn, tx, """
+            SELECT origin_turn_id FROM conversation_jobs
+            WHERE status='succeeded' AND result->'result'->>'workId'=$1::text
+              AND (action='start_subagent' OR action='continue_work' AND result->'result'->>'runId'=$2::text)
+            ORDER BY created_at DESC LIMIT 1
+            """, [work["id"], run["id"]], ct);
+        Require(origin is not null, 409, "Ask the requesting agent to open the PR from an operator-authorized conversation.");
+        var arguments = JsonSerializer.SerializeToElement(new
+        {
+            request.Repository, request.Head, request.Base, request.Title, request.Body,
+            reviewer = body.Property("reviewer"), workerId = worker, runId = run["id"], ownerId = work["agentId"],
+            authorId = run.JsonValue("workerAssignment").ValueKind == JsonValueKind.Object ? worker : work["agentId"]
+        }, Json);
+        return await EnqueueAsync(conn, tx, origin!.GuidValue("originTurnId"), PullRequestPublication.Action, arguments, ct,
+            publishingRun: run.GuidValue("id"));
+    }
+
+    private static async Task<object> EnqueueAsync(NpgsqlConnection conn, NpgsqlTransaction tx, Guid origin,
+        string action, JsonElement body, CancellationToken ct, Guid? publishingRun = null)
+    {
         var existing = await OneAsync(conn, tx, """
             SELECT id,status FROM conversation_jobs
             WHERE origin_turn_id=$1 AND action=$2 AND fingerprint=md5(($3::jsonb)::text)
             """, [origin, action, body], ct);
         if (existing is not null) return existing;
-        Require(await OneAsync(conn, tx, "SELECT id FROM conversation_jobs WHERE origin_turn_id=$1 OFFSET 15 LIMIT 1", [origin], ct) is null,
-            429, "This request already started 16 background operations.");
+        var isRead = BackgroundReads.Contains(action, StringComparer.Ordinal);
+        var limit = isRead ? 64 : 16;
+        Require(await OneAsync(conn, tx, """
+            SELECT id FROM conversation_jobs WHERE origin_turn_id=$1 AND action NOT IN ('pr_changed','work_finished')
+              AND (action=ANY($2::text[]))=$3
+              AND CASE WHEN $5::uuid IS NULL THEN NOT (action='pr_create' AND arguments ? 'runId')
+                  ELSE action='pr_create' AND arguments->>'runId'=$5::uuid::text END
+            OFFSET $4 LIMIT 1
+            """, [origin, BackgroundReads, isRead, limit - 1, publishingRun], ct) is null,
+            429, $"This request reached its limit of {limit} background {(isRead ? "reads" : "actions")}.");
         return (await OneAsync(conn, tx, """
             INSERT INTO conversation_jobs(origin_turn_id,action,arguments,fingerprint)
             VALUES($1,$2,$3,md5(($3::jsonb)::text))
@@ -139,26 +311,31 @@ internal sealed class ConversationJobs(NpgsqlDataSource database, IWorkTracker t
                 throw new ApiError(409, "The previous creation attempt was interrupted. Check GitHub for the issue before submitting it again.");
             if (job.TextValue("priorStatus") == "running" && action == "issue_update")
                 throw new ApiError(409, "The previous update was interrupted. Read the current issue before retrying.");
+            if (job.TextValue("priorStatus") == "running" && action == PullRequestChanges.Review)
+                throw new ApiError(409, "The prior review submission was interrupted. Check existing GitHub reviews before retrying.");
             object? result = null;
-            TrackedIssue? issue = null;
             if (action == "start_subagent")
             {
-                if (arguments.Property("number").ValueKind != JsonValueKind.Undefined)
-                    issue = await ReadConnectedIssueAsync(await ResolveAsync(job, arguments, timeout.Token), Number(arguments), timeout.Token);
+                var hasIssue = arguments.Property("number").ValueKind != JsonValueKind.Undefined;
+                var reference = arguments.Property("repository").Text("Repository", 300, false);
+                var source = hasIssue || reference.Contains('/') ? await ResolveAsync(job, arguments, timeout.Token) : null;
+                var issue = hasIssue
+                    ? await ReadConnectedIssueAsync(source!.TrackerRepository, Number(arguments), timeout.Token) : null;
+                result = new WorkerSource(issue, source?.Alias);
             }
             else
                 result = await ExecuteIssueAsync(job, action, arguments, timeout.Token);
-            await CompleteAsync(job, result, issue, null, ct);
+            await CompleteAsync(job, result, null, ct);
         }
-        catch (ApiError error) { await CompleteAsync(job, null, null, error.Message, ct); }
+        catch (ApiError error) { await CompleteAsync(job, null, error.Message, ct); }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
-            await CompleteAsync(job, null, null, "The operation took too long. For an issue change, check GitHub before retrying.", ct);
+            await CompleteAsync(job, null, "The operation took too long. For an issue change, check GitHub before retrying.", ct);
         }
         catch (Exception error) when (!ct.IsCancellationRequested)
         {
             Console.Error.WriteLine($"Conversation job {job["id"]}: {error.Message}");
-            await CompleteAsync(job, null, null, "The operation could not complete. For an issue change, check GitHub before retrying.", ct);
+            await CompleteAsync(job, null, "The operation could not complete. For an issue change, check GitHub before retrying.", ct);
         }
     }
 
@@ -171,13 +348,111 @@ internal sealed class ConversationJobs(NpgsqlDataSource database, IWorkTracker t
             var count = arguments.Property("mode").Optional() == "count";
             filters["countOnly"] = count;
             if (count) filters.Remove("cursor");
-            return await IssueBrowser.ReadAsync(database, tracker, company, JsonSerializer.SerializeToElement(filters), ct, compact: true);
+            return await issueBrowser.ReadAsync(company, JsonSerializer.SerializeToElement(filters), ct, compact: true);
         }
 
-        var repository = await ResolveAsync(job, arguments, ct);
+        var source = await ResolveAsync(job, arguments, ct);
+        var repository = source.TrackerRepository;
+        if (action == RepositorySourceRequest.Action)
+            return await tracker.ReadRepositorySourceAsync(repository, RepositorySourceRequest.Parse(arguments), ct);
+        if (action == WorkContinuation.Action)
+        {
+            var tracked = await ReadConnectedIssueAsync(repository, Number(arguments), ct);
+            Require(tracked.State == "open", 409, "The GitHub issue must be open to continue work.");
+            return new WorkContinuation.Target(tracked, source.Alias);
+        }
+        if (action == WorkDelegation.Action)
+        {
+            var delegatedIssue = await ReadConnectedIssueAsync(repository, Number(arguments), ct);
+            Require(delegatedIssue.State == "open", 409, "Choose an open issue to delegate.");
+            return delegatedIssue;
+        }
+        if (action == PullRequestPublication.Action)
+        {
+            var request = PullRequestPublication.Parse(arguments);
+            await using var conn = await database.OpenConnectionAsync(ct);
+            await PullRequestPublication.ValidateReviewerAsync(conn, null, company, request, ct);
+            if (request.ReviewerAgentId is Guid reviewer)
+            {
+                var submitter = job.GuidValue("agentId");
+                var author = arguments.Property("authorId").OptionalId("Author") ??
+                    arguments.Property("ownerId").OptionalId("Work owner") ?? submitter;
+                Require(reviewer != author && reviewer != (arguments.Property("workerId").OptionalId("Worker") ?? submitter),
+                    409, "Choose a different AI Studio agent to review the work.");
+            }
+            if (arguments.Property("runId").OptionalId("Run") is Guid run)
+                Require(await OneAsync(conn, null, """
+                    SELECT id FROM runs WHERE id=$1 AND status IN ('running','succeeded') AND NOT cancel_requested
+                    """, [run], ct) is not null, 409, "The requesting execution run was canceled or failed.");
+            return await PullRequestPublication.OpenAsync(publicationTracker, pullRequests, source, request,
+                arguments.Property("workerId").OptionalId("Worker"), ct);
+        }
+        if (action == PullRequestChanges.Files)
+            return await publicationTracker.ReadFilesAsync(repository, Number(arguments),
+                PullRequestChanges.Integer(arguments.Property("page"), "page", 1, PullRequestChanges.MaximumFiles / PullRequestChanges.PageSize, 1),
+                PullRequestChanges.Head(arguments.Property("headCommit"), required: false), ct);
+        if (action == PullRequestChanges.FileRead)
+        {
+            var selection = PullRequestChanges.ReadFileSelection(arguments);
+            return await publicationTracker.ReadChangedFileAsync(repository, Number(arguments), selection.FileIndex,
+                selection.Head, selection.Offset, ct);
+        }
+        if (action == PullRequestChanges.Review)
+        {
+            await using var conn = await database.OpenConnectionAsync(ct);
+            var pullNumber = Number(arguments);
+            var decision = PullRequestChanges.ReviewEvent(arguments);
+            var independentReviewer = await PullRequestChanges.IsReviewerAsync(conn, null, job.GuidValue("originTurnId"),
+                company, job.GuidValue("agentId"), repository, pullNumber, ct, anyThread: true);
+            if (decision == "approve" && !independentReviewer)
+                Require(await OneAsync(conn, null, """
+                    SELECT publication.id FROM conversation_jobs publication
+                    JOIN conversation_turns submission ON submission.id=publication.origin_turn_id
+                    JOIN agents author ON author.id=submission.agent_id AND author.company_id=$1
+                    WHERE publication.action='pr_create' AND publication.status='succeeded'
+                      AND lower(publication.result->'result'->'pullRequest'->>'url')=$2
+                    LIMIT 1
+                    """, [company, $"https://github.com/{repository}/pull/{pullNumber}".ToLowerInvariant()], ct) is null, 409,
+                    "This pull request requires an assigned AI Studio reviewer distinct from the submitter and work owner.");
+            return await publicationTracker.SubmitReviewAsync(repository, pullNumber,
+                PullRequestChanges.Head(arguments.Property("headCommit"))!, decision,
+                arguments.Property("body").Text("Review body", 8000), independentReviewer, ct);
+        }
+        if (action == PullRequestChanges.Merge)
+        {
+            var pullNumber = Number(arguments);
+            var head = PullRequestChanges.Head(arguments.Property("headCommit"))!;
+            await using var conn = await database.OpenConnectionAsync(ct);
+            var url = $"https://github.com/{repository}/pull/{pullNumber}";
+            var review = await PullRequestChanges.ReadStudioReviewAsync(conn, company, url, head, ct);
+            Require(review?.TextValue("decision") == "approve", 409,
+                "The current commit needs an approval from the assigned AI Studio reviewer before merging.");
+            await PullRequestVerification.RequirePassAsync(conn, company, url, head, ct);
+            return await publicationTracker.MergePullRequestAsync(repository, pullNumber, head, ct);
+        }
+        if (action == "pr_list")
+        {
+            var filter = PullRequestFilter(arguments);
+            return await publicationTracker.ListPullRequestsAsync(repository, filter.Status, filter.Head, filter.Page, ct);
+        }
+        if (action == "pr_read")
+        {
+            var page = await pullRequests.ReadAsync(repository, Number(arguments),
+                PullRequestWatches.ReadCursor(arguments.Property("cursor")), ct);
+            await using var conn = await database.OpenConnectionAsync(ct);
+            var studioReview = await PullRequestChanges.ReadStudioReviewAsync(conn, company, page.PullRequest.Url,
+                page.PullRequest.HeadCommit, ct);
+            return PullRequestWatches.Describe(page, studioReview);
+        }
+        if (action == "pr_watch")
+            return new WatchSource(await pullRequests.ObserveAsync(repository, Number(arguments), ct), source.Alias);
         if (action == "issue_create")
         {
-            try { return await tracker.CreateIssueAsync(repository, IssueFields(arguments, create: true), ct); }
+            var fields = IssueFields(arguments, create: true);
+            var prior = await FindOpenedIssueAsync(job, repository, fields.Property("title").GetString()!,
+                arguments.Property("workKey").Optional(), ct);
+            if (prior is not null) return prior;
+            try { return await tracker.CreateIssueAsync(repository, fields, ct); }
             catch (ApiError error) when (error.Status is 502 or 504)
             {
                 throw new ApiError(error.Status, "GitHub did not confirm creation. Check the repository for the issue before submitting it again.");
@@ -210,15 +485,83 @@ internal sealed class ConversationJobs(NpgsqlDataSource database, IWorkTracker t
         return result;
     }
 
-    private async Task CompleteAsync(Dictionary<string, object?> job, object? result, TrackedIssue? issue, string? error, CancellationToken ct)
+    private async Task<object?> FindOpenedIssueAsync(Dictionary<string, object?> job, string repository, string title,
+        string? workKey, CancellationToken ct)
+    {
+        await using var conn = await database.OpenConnectionAsync(ct);
+        var prior = await OneAsync(conn, null, """
+            SELECT earlier.result->'result'->>'number' AS number,
+                   $4 IS NOT NULL AND lower(earlier.arguments->>'workKey')=lower($4) AS same_key
+            FROM conversation_turns current_turn
+            JOIN conversation_turns prior_turn ON prior_turn.chat_thread_id=current_turn.chat_thread_id
+            JOIN conversation_jobs earlier ON earlier.origin_turn_id=prior_turn.id
+            WHERE current_turn.id=$1 AND earlier.action='issue_create' AND earlier.status='succeeded'
+              AND (lower(earlier.result->'result'->>'title')=lower($2) OR lower(earlier.arguments->>'workKey')=lower($4))
+              AND left(lower(earlier.result->'result'->>'url'),length($3))=$3
+            ORDER BY same_key DESC NULLS LAST,earlier.created_at DESC LIMIT 1
+            """, [job["originTurnId"], title, $"https://github.com/{repository.ToLowerInvariant()}/issues/", workKey], ct);
+        if (!int.TryParse(prior?.TextValue("number"), out var number)) return null;
+        var issue = await ReadConnectedIssueAsync(repository, number, ct);
+        if (issue.State != "open" ||
+            prior!["sameKey"] is not true && !string.Equals(issue.Title, title, StringComparison.OrdinalIgnoreCase)) return null;
+        return new { number, issue.Url, issue.Title, issue.State, issue.Labels, issue.Assignees, alreadyExists = true };
+    }
+
+    private async Task CompleteAsync(Dictionary<string, object?> job, object? result, string? error, CancellationToken ct)
     {
         await using var conn = await database.OpenConnectionAsync(ct);
         await using var tx = await conn.BeginTransactionAsync(ct);
         var id = job.GuidValue("id");
         if (await OneAsync(conn, tx, "SELECT id FROM conversation_jobs WHERE id=$1 AND lease_token=$2 FOR UPDATE",
                 [id, job["leaseToken"]], ct) is null) return;
-        if (error is null && job.TextValue("action") == "start_subagent")
-            result = await StartSubagentAsync(conn, tx, job, issue, ct);
+        if (error is null && job.TextValue("action") == WorkDelegation.Action)
+            result = await WorkDelegation.SendAsync(conn, tx, job, job.JsonValue("arguments"), (TrackedIssue)result!, ct);
+
+        if (result is WorkContinuation.Target target)
+            result = await WorkContinuation.QueueAsync(conn, tx, job, target, ct);
+
+        if (result is WorkerSource worker)
+            result = await StartSubagentAsync(conn, tx, job, worker, ct);
+
+        if (result is PullRequestPublication.Publication publication)
+            result = await PullRequestPublication.FinishAsync(conn, tx, job, publication, ct);
+
+        if (result is WatchSource watch)
+        {
+            var arguments = job.JsonValue("arguments");
+            result = await PullRequestWatches.StartAsync(conn, tx, job, watch.Alias, watch.Observation,
+                PullRequestWatches.Interval(arguments), ct);
+        }
+
+        if (result is SubmittedPullRequestReview review)
+        {
+            var company = job.GuidValue("companyId");
+            var team = await ActivityIntegrations.AgentTeamAsync(conn, tx, company, job.GuidValue("agentId"), ct);
+            var ownerNotified = await WorkDelegation.RelayReviewFeedbackAsync(conn, tx, job, review, ct);
+            result = new { review.Url, review.State, review.HeadCommit, review.RequestedDecision,
+                review.SubmittedDecision, review.FallbackReason, review.StudioDecision, ownerNotified,
+                reviewerAgentId = job["agentId"], prUrl = review.Url.Split('#', 2)[0] };
+            var evidence = JsonSerializer.SerializeToElement(result, Json);
+            var activity = await ActivityEngine.CreateAsync(conn, tx, company, team, ActivityEngine.PullRequestReview,
+                new ActivityEngine.Subject(review.StudioDecision == "approve" ? "Pull request approved in AI Studio" :
+                    $"Pull request review submitted · {review.State.ToLowerInvariant().Replace('_', ' ')}",
+                    review.Url, evidence, JsonSerializer.SerializeToElement(new { })), "pull-request-review-submission", id, ct);
+            await ActivityEngine.StateAsync(conn, tx, activity, "succeeded", evidence, ct);
+        }
+        if (result is MergedPullRequest merge)
+        {
+            var company = job.GuidValue("companyId");
+            await PullRequestVerification.CompleteMergedWorkAsync(conn, tx, company, merge, ct);
+            if (!merge.AlreadyMerged)
+            {
+                var team = await ActivityIntegrations.AgentTeamAsync(conn, tx, company, job.GuidValue("agentId"), ct);
+                var evidence = JsonSerializer.SerializeToElement(merge, Json);
+                var activity = await ActivityEngine.CreateAsync(conn, tx, company, team, ActivityEngine.PullRequestUpdate,
+                    new ActivityEngine.Subject("Pull request merged", merge.Url, evidence, JsonSerializer.SerializeToElement(new { })),
+                    "pull-request-merge", id, ct);
+                await ActivityEngine.StateAsync(conn, tx, activity, "succeeded", evidence, ct);
+            }
+        }
 
         var status = error is null ? "succeeded" : "failed";
         var payload = JsonSerializer.SerializeToElement(new { id, action = job["action"], status, result, error }, Json);
@@ -237,22 +580,24 @@ internal sealed class ConversationJobs(NpgsqlDataSource database, IWorkTracker t
             JOIN agent_chat_routes route ON route.id=c.agent_id
             JOIN runners runner ON runner.id=route.runner_id AND runner.revoked_at IS NULL
             WHERE c.agent_id=$1 AND j.status IN ('succeeded','failed')
+                AND studio_runner_profile_available(runner.profiles,route.profile_id,true)
             ON CONFLICT DO NOTHING
             """, [agent], ct);
 
     private async Task<object> StartSubagentAsync(NpgsqlConnection conn, NpgsqlTransaction tx,
-        Dictionary<string, object?> job, TrackedIssue? issue, CancellationToken ct)
+        Dictionary<string, object?> job, WorkerSource source, CancellationToken ct)
     {
         var body = job.JsonValue("arguments");
         var company = job.GuidValue("companyId");
         var agent = job.GuidValue("agentId");
         var runnerId = job.GuidValue("runnerId");
-        var alias = body.Property("repository").Text("Repository alias", 120, false);
+        var alias = source.Alias ?? body.Property("repository").Text("Repository", 300, false);
+        var issue = source.Issue;
         var profile = job.TextValue("profileId")!;
         var runner = await OneAsync(conn, tx, """
             SELECT profiles,repositories FROM runners WHERE id=$1 AND company_id=$2 AND revoked_at IS NULL
             """, [runnerId, company], ct);
-        Require(runner is not null && runner.JsonValue("profiles").EnumerateArray().Any(p => p.Property("id").Optional() == profile),
+        Require(runner is not null && runner.JsonValue("profiles").EnumerateArray().Any(p => p.Property("id").Optional() == profile && Relay.ModelRouting.IsRunnable(p)),
             409, "The conversation's runner profile is unavailable.");
         Require(alias.Length == 0 || runner!.JsonValue("repositories").EnumerateArray().Any(p => p.Optional() == alias),
             409, "Map that repository on the conversation runner before starting work.");
@@ -291,16 +636,51 @@ internal sealed class ConversationJobs(NpgsqlDataSource database, IWorkTracker t
                 ON CONFLICT(company_id,tracker,tracker_id) DO UPDATE SET agent_id=EXCLUDED.agent_id,
                   title=EXCLUDED.title,description=EXCLUDED.description,tracker_state=EXCLUDED.tracker_state,
                   tracker_url=EXCLUDED.tracker_url,repository=COALESCE(work.repository,EXCLUDED.repository)
-                WHERE work.status IN ('todo','blocked','canceled') AND (work.agent_id IS NULL OR work.agent_id=$9)
-                  AND (work.repository IS NULL OR work.repository=$4)
+                WHERE work.status IN ('todo','blocked','canceled','review') AND (work.agent_id IS NULL OR work.agent_id=$9)
+                  AND (work.status<>'review' OR work.agent_id=$9) AND (work.repository IS NULL OR work.repository=$4)
                 RETURNING *
                 """, [company, issue.Title, issue.Body, alias, tracker.Name, issue.Id, issue.Url, issue.State, agent], ct))
-                ?? throw new ApiError(409, "This issue is already assigned, running, awaiting review, or mapped elsewhere in AI Studio.");
+                ?? await FindActiveWorkAsync(conn, tx, company, agent, alias, issue, ct);
+            if (work.GetValueOrDefault("activeRunId") is Guid active)
+                return new { workId = work["id"], runId = active, workerId = work["activeWorkerId"],
+                    issue = issue.Url, status = work.TextValue("activeRunStatus"), alreadyActive = true };
         }
-        var run = (Dictionary<string, object?>)(await StudioApi.EnqueueAsync(conn, tx, work.GuidValue("id"), runnerId, profile, true, ct, brief, assignment))!;
+        var handoff = await WorkDelegation.LoadAsync(conn, tx, job.GuidValue("originTurnId"), agent, ct);
+        var delegatedContinuation = handoff?.JsonValue("scope").Property("transferredWorkId").OptionalId("Prior work") == work.GuidValue("id");
+        Guid? priorRunId = null;
+        if (work.TextValue("status") == "review")
+        {
+            var previous = await OneAsync(conn, tx, """
+                SELECT id,worker_assignment FROM runs WHERE work_id=$1 AND status='succeeded'
+                ORDER BY created_at DESC,id DESC LIMIT 1
+                """, [work["id"]], ct) ?? throw new ApiError(409, "The prior run is unavailable for continuation.");
+            priorRunId = previous.GuidValue("id");
+            var priorAssignment = previous.JsonValue("workerAssignment");
+            var savedAssignment = priorAssignment.ValueKind == JsonValueKind.Object
+                ? priorAssignment.Deserialize<StudioApi.WorkerAssignment>() : null;
+            Require(assignment is null || savedAssignment == assignment ||
+                delegatedContinuation && savedAssignment?.RoleId == assignment.RoleId && savedAssignment.TeamId == assignment.TeamId,
+                409, "Continue this run with its prior worker role and team.");
+        }
+        var run = (Dictionary<string, object?>)(await StudioApi.EnqueueAsync(conn, tx, work.GuidValue("id"), runnerId, profile, true, ct, brief, assignment, preserveDelegatedCheckpoint: delegatedContinuation))!;
+        if (priorRunId is Guid prior)
+        {
+            var review = await ActivityEngine.FindBoundAsync(conn, tx, ActivityEngine.RunReview, prior, ct);
+            if (review is not null)
+                await ActivityEngine.StateAsync(conn, tx, review, "canceled", new { continuedByRunId = run["id"] }, ct);
+        }
         return new { workId = work["id"], runId = run["id"], workerId = run["workerAgentId"],
-            role = assignment?.RoleName, issue = issue?.Url, status = "queued" };
+            role = assignment?.RoleName, issue = issue?.Url, status = "queued", continuedFromRunId = priorRunId };
     }
+
+    private async Task<Dictionary<string, object?>> FindActiveWorkAsync(NpgsqlConnection conn, NpgsqlTransaction tx,
+        Guid company, Guid agent, string alias, TrackedIssue issue, CancellationToken ct) =>
+        await OneAsync(conn, tx, """
+            SELECT w.id,r.id AS active_run_id,r.worker_agent_id AS active_worker_id,r.status AS active_run_status
+            FROM work w JOIN runs r ON r.work_id=w.id AND r.status IN ('queued','running')
+            WHERE w.company_id=$1 AND w.tracker=$2 AND w.tracker_id=$3 AND w.agent_id=$4 AND w.repository=$5
+            """, [company, tracker.Name, issue.Id, agent, alias], ct)
+        ?? throw new ApiError(409, "This issue is complete, assigned elsewhere, or mapped to another repository in AI Studio.");
 
     private async Task<TrackedIssue> ReadConnectedIssueAsync(string repository, int number, CancellationToken ct)
     {
@@ -310,19 +690,76 @@ internal sealed class ConversationJobs(NpgsqlDataSource database, IWorkTracker t
         return issue;
     }
 
-    private async Task<string> ResolveAsync(Dictionary<string, object?> job, JsonElement body, CancellationToken ct)
+    private async Task<IssueBrowser.Repository> ResolveAsync(Dictionary<string, object?> job, JsonElement body, CancellationToken ct)
     {
         await using var conn = await database.OpenConnectionAsync(ct);
-        var alias = Repository(body);
-        var repositories = await IssueBrowser.RepositoriesAsync(conn, job.GuidValue("companyId"), ct);
-        return repositories.FirstOrDefault(source => source.Alias == alias)?.TrackerRepository
-            ?? throw new ApiError(404, "Choose an issue repository connected to this company.");
+        var reference = Repository(body);
+        var repositories = await issueBrowser.RepositoriesAsync(conn, job.GuidValue("companyId"), ct, reference);
+        var repository = repositories.FirstOrDefault() ?? throw IssueBrowser.RepositoryUnavailable(reference);
+        if (job.TextValue("action") is "issue_update" or "start_subagent" or PullRequestPublication.Action)
+        {
+            var delegation = await WorkDelegation.LoadAsync(conn, null, job.GuidValue("originTurnId"), job.GuidValue("agentId"), ct);
+            Require(delegation is null || delegation["canAct"] is true, 409, "This issue is now owned by another agent.");
+            Require(delegation is null || repository.TrackerRepository.Equals(
+                delegation.JsonValue("scope").Property("github").Optional(), StringComparison.OrdinalIgnoreCase),
+                409, "The delegated issue's GitHub repository mapping changed.");
+        }
+        return repository;
     }
 
-    private static string Repository(JsonElement body) => body.Property("repository").Text("Repository alias", 120);
+    private static async Task<object> WorkStatusAsync(NpgsqlConnection conn, NpgsqlTransaction tx, Guid company,
+        Guid caller, JsonElement body, CancellationToken ct)
+    {
+        var reference = Repository(body);
+        var number = Number(body);
+        var qualified = reference.Contains('/') ? GitHubWorkTracker.RepositoryName(reference) : null;
+        var work = await OneAsync(conn, tx, """
+            SELECT w.id AS work_id,w.title,w.status AS work_status,w.tracker_url AS issue,
+                owner.name AS owner,owner.id AS owner_id, handoff.thread_id AS handoff_thread_id,
+                run.id AS run_id,run.status AS run_status,worker.name AS worker,
+                run.created_at AS queued_at,run.error,COALESCE(NULLIF(run.result,''),run.checkpoint->>'handoff') AS summary
+            FROM work w
+            LEFT JOIN agents owner ON owner.id=w.agent_id
+            LEFT JOIN LATERAL (
+                SELECT r.id,r.status,r.worker_agent_id,r.created_at,r.error,r.result,r.checkpoint FROM runs r
+                WHERE r.work_id=w.id ORDER BY r.created_at DESC,r.id DESC LIMIT 1
+            ) run ON true
+            LEFT JOIN agents worker ON worker.id=run.worker_agent_id
+            LEFT JOIN LATERAL (
+                SELECT p.thread_id FROM chat_posts p
+                JOIN chat_threads t ON t.id=p.thread_id AND t.company_id=w.company_id
+                JOIN chat_members m ON m.thread_id=t.id AND m.kind='agent' AND m.participant=$5::uuid::text
+                WHERE p.work_delegation->>'recipient'=w.agent_id::text
+                  AND lower(w.tracker_url)=lower('https://github.com/' || (p.work_delegation->>'github')
+                      || '/issues/' || (p.work_delegation->>'number'))
+                ORDER BY p.created_at DESC,p.id DESC LIMIT 1
+            ) handoff ON true
+            WHERE w.company_id=$1 AND w.tracker='github'
+              AND ($2::text IS NOT NULL AND lower(w.tracker_url)=lower('https://github.com/'||$2||'/issues/'||$4::text)
+                   OR $2::text IS NULL AND w.repository=$3 AND w.tracker_url LIKE '%/issues/'||$4::text)
+            ORDER BY run.created_at DESC NULLS LAST,w.id LIMIT 1
+            """, [company, qualified, reference, number, caller], ct);
+        if (work is null) return new { found = false, repository = reference, number };
+        work["found"] = true;
+        work["summary"] = work.TextValue("summary") is string summary ? Clip(summary, 4000) : null;
+        return work;
+    }
+
+    private static (string Status, string? Head, int Page) PullRequestFilter(JsonElement body)
+    {
+        var status = body.Property("status").Optional() is null ? "open" : body.Property("status").Choice("PR status", "open", "closed", "all");
+        var head = body.Property("head").Text("Head branch", 1024, false);
+        var pageValue = body.Property("page");
+        if (pageValue.ValueKind == JsonValueKind.Undefined) return (status, head.Length == 0 ? null : head, 1);
+        Require(pageValue.ValueKind == JsonValueKind.Number && pageValue.TryGetInt32(out _) &&
+            pageValue.GetInt32() is >= 1 and < int.MaxValue, 400, "Choose a positive PR page number.");
+        return (status, head.Length == 0 ? null : head, pageValue.GetInt32());
+    }
+
+    private static string Repository(JsonElement body) => body.Property("repository").Text("Repository", 300);
     private static int Number(JsonElement body) =>
         body.Property("number") is { ValueKind: JsonValueKind.Number } number && number.TryGetInt32(out var value) && value > 0
-            ? value : throw new ApiError(400, "Choose a positive GitHub issue number.");
+            ? value : throw new ApiError(400, "Choose a positive GitHub issue or pull request number.");
 
     private static JsonElement IssueFields(JsonElement body, bool create = false)
     {

@@ -21,6 +21,7 @@
       <button data-view="agents" data-icon="◈" type="button">Agents</button>
       <button data-view="inbox" data-icon="▱" type="button">Chats</button>
       <button data-view="runners" data-icon="⊞" type="button">Runners</button>
+      <button data-view="usage" data-icon="◴" type="button">Usage</button>
     </nav>
     <div class="sidebar-footer"><span id="connection" class="connection-dot" aria-hidden="true"></span><span id="connection-label" role="status">Connecting</span></div>
   </aside>
@@ -29,10 +30,26 @@
     <div id="content" class="content" aria-live="off"><p class="loading">Loading workspace…</p></div>
     <div id="issue-reset-status" role="status"></div>
     <div id="activity-reset-status" role="status"></div>
+    <div id="chat-discovery-status" role="status"></div>
+    <div id="chat-announcement" role="status"></div>
+    <div id="chat-reply-announcement" role="status"></div>
   </main>
   <dialog id="dialog" aria-labelledby="dialog-title">
     <div class="dialog-header"><h2 id="dialog-title"></h2><button id="close-dialog" class="icon-button" type="button" aria-label="Close">×</button></div>
     <div id="dialog-body"></div>
+  </dialog>
+  <dialog id="chat-hide-dialog" aria-labelledby="chat-hide-title" aria-describedby="chat-hide-description">
+    <div class="dialog-header"><h2 id="chat-hide-title" tabindex="-1"></h2></div>
+    <form id="chat-hide-form">
+      <p id="chat-hide-members"></p>
+      <p id="chat-hide-activity"></p>
+      <p id="chat-hide-description">This clears your unsent draft. Other participants keep the chat and its history. A new message from another participant brings it back to your list.</p>
+      <p id="chat-hide-error" class="form-error" role="alert"></p>
+      <div class="actions form-actions">
+        <button class="button" type="button" id="chat-hide-cancel" autofocus>Cancel</button>
+        <button class="button button--danger" type="submit" id="chat-hide-submit">Hide for me</button>
+      </div>
+    </form>
   </dialog>
   <div class="toast-region" id="toast-region" aria-live="polite"></div>
 </body>

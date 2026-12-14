@@ -5,7 +5,7 @@ using static AiStudio.Sql;
 
 namespace AiStudio;
 
-internal sealed class StudioApi(NpgsqlDataSource database, IWorkTracker workTracker)
+internal sealed class StudioApi(NpgsqlDataSource database, IWorkTracker workTracker, IssueBrowser issueBrowser)
 {
     internal const string RunnerFields = "id,name,profiles,repositories,last_seen,created_at,revoked_at,built_in,owner_node";
     internal const string RunFields = "id,work_id,runner_id,profile_id,status,cancel_requested,logs,checkpoint,result,error,created_at,worker_agent_id,company_repo_alias,company_repo_revision";
@@ -22,7 +22,7 @@ internal sealed class StudioApi(NpgsqlDataSource database, IWorkTracker workTrac
         if (parts is ["api", "companies", var chatCompany, "agents", var chatAgent, "conversation"])
             return await ConversationApi.RouteAsync(conn, Id(chatCompany), Id(chatAgent), method, body, ct);
         if (method == "GET" && parts is ["api", "companies", var labelCompany, "issue-labels"])
-            return await IssueBrowser.LabelsAsync(conn, workTracker, Id(labelCompany), ct);
+            return await issueBrowser.LabelsAsync(conn, Id(labelCompany), ct);
         if (parts is ["api", "companies", var trackerCompany, "tracked-issues", var repository])
         {
             var companyId = Id(trackerCompany);
@@ -33,6 +33,7 @@ internal sealed class StudioApi(NpgsqlDataSource database, IWorkTracker workTrac
         if (parts.Length is 3 or 4 && parts[1] == "companies")
         {
             var companyId = Id(parts[2]);
+            var issueRepositories = parts.Length == 3 && method == "GET" ? await issueBrowser.RepositoriesAsync(conn, companyId, ct) : null;
             var company = await OneAsync(conn, null, "SELECT * FROM companies WHERE id=$1", [companyId], ct)
                 ?? throw new ApiError(404, "Company not found.");
             if (parts.Length == 3 && method == "GET")
@@ -43,7 +44,7 @@ internal sealed class StudioApi(NpgsqlDataSource database, IWorkTracker workTrac
                     ["agents"] = await ManyAsync(conn, null, "SELECT * FROM agents WHERE company_id=$1 ORDER BY created_at", [companyId], ct),
                     ["repositories"] = await ManyAsync(conn, null,
                         "SELECT alias,sparse_paths,tracker_repository FROM company_work_repositories WHERE company_id=$1 ORDER BY alias", [companyId], ct),
-                    ["issueRepositories"] = await IssueBrowser.RepositoriesAsync(conn, companyId, ct),
+                    ["issueRepositories"] = issueRepositories,
                     ["work"] = await ManyAsync(conn, null, "SELECT * FROM work WHERE company_id=$1 ORDER BY created_at DESC", [companyId], ct),
                     ["runners"] = await ManyAsync(conn, null, $"SELECT {RunnerFields} FROM runners WHERE company_id=$1 AND revoked_at IS NULL ORDER BY created_at", [companyId], ct),
                     ["messages"] = await ManyAsync(conn, null, "SELECT * FROM messages WHERE company_id=$1 ORDER BY created_at DESC LIMIT 250", [companyId], ct),
@@ -124,13 +125,13 @@ internal sealed class StudioApi(NpgsqlDataSource database, IWorkTracker workTrac
     }
 
     internal Task<object> BrowseIssuesAsync(Guid company, JsonElement body, CancellationToken ct) =>
-        IssueBrowser.ReadAsync(database, workTracker, company, body, ct);
+        issueBrowser.ReadAsync(company, body, ct);
 
-    private static async Task<string> TrackerRepositoryAsync(NpgsqlConnection conn, Guid company, string alias, CancellationToken ct)
+    private async Task<string> TrackerRepositoryAsync(NpgsqlConnection conn, Guid company, string alias, CancellationToken ct)
     {
-        var repositories = await IssueBrowser.RepositoriesAsync(conn, company, ct);
+        var repositories = await issueBrowser.RepositoriesAsync(conn, company, ct, alias);
         return repositories.FirstOrDefault(repo => repo.Alias == alias)?.TrackerRepository ??
-            throw new ApiError(404, "Connect this repository to GitHub Issues first.");
+            throw new ApiError(404, "No GitHub remote was found. Link a checkout with a GitHub remote.");
     }
 
     private async Task<object?> TrackIssueExecutionAsync(NpgsqlConnection conn, Guid company, string alias,
@@ -258,7 +259,8 @@ internal sealed class StudioApi(NpgsqlDataSource database, IWorkTracker workTrac
     internal sealed record WorkerAssignment(Guid ParentAgentId, Guid RoleId, string RoleName, Guid? TeamId);
 
     internal static async Task<object?> EnqueueAsync(NpgsqlConnection conn, NpgsqlTransaction tx, Guid id, Guid runner,
-        string profile, bool inherit, CancellationToken ct, string? parentBrief = null, WorkerAssignment? workerAssignment = null)
+        string profile, bool inherit, CancellationToken ct, string? parentBrief = null, WorkerAssignment? workerAssignment = null,
+        bool preserveDelegatedCheckpoint = false)
     {
         var previous = inherit ? await OneAsync(conn, tx, """
             SELECT checkpoint,company_repo_alias,company_repo_revision,parent_brief,worker_assignment
@@ -267,8 +269,8 @@ internal sealed class StudioApi(NpgsqlDataSource database, IWorkTracker workTrac
         var work = await WorkAsync(conn, tx, id, false, ct);
         var previousAssignment = previous?.GetValueOrDefault("workerAssignment") is JsonElement stored
             ? stored.Deserialize<WorkerAssignment>() : null;
-        if (workerAssignment is not null && workerAssignment != previousAssignment ||
-            previousAssignment is not null && !Equals(work["agentId"], previousAssignment.ParentAgentId))
+        if (!preserveDelegatedCheckpoint && (workerAssignment is not null && workerAssignment != previousAssignment ||
+            previousAssignment is not null && !Equals(work["agentId"], previousAssignment.ParentAgentId)))
             previous = null;
         object? workerId = null;
         if (work["agentId"] is Guid assigned)
@@ -276,6 +278,8 @@ internal sealed class StudioApi(NpgsqlDataSource database, IWorkTracker workTrac
             var agent = (await OneAsync(conn, tx, "SELECT * FROM agents WHERE id=$1", [assigned], ct))!;
             if (workerAssignment is null && previous is not null && previousAssignment?.ParentAgentId == assigned)
                 workerAssignment = previousAssignment;
+            if (workerAssignment is null && agent["executionWorker"] is false)
+                await Organization.RequireEligibleInheritedRolesAsync(conn, tx, assigned, ct);
             var team = workerAssignment is null ? agent["teamId"] : workerAssignment.TeamId;
             var teams = workerAssignment is null ? agent["teamIds"] :
                 workerAssignment.TeamId is Guid teamId ? new[] { teamId } : Array.Empty<Guid>();
@@ -307,7 +311,7 @@ internal sealed class StudioApi(NpgsqlDataSource database, IWorkTracker workTrac
         return run;
     }
 
-    private static async Task<object?> WorkActionAsync(NpgsqlConnection conn, NpgsqlTransaction tx, Guid id, string action, JsonElement body, CancellationToken ct)
+    internal static async Task<object?> WorkActionAsync(NpgsqlConnection conn, NpgsqlTransaction tx, Guid id, string action, JsonElement body, CancellationToken ct)
     {
         if (action == "cancel")
         {
@@ -334,7 +338,7 @@ internal sealed class StudioApi(NpgsqlDataSource database, IWorkTracker workTrac
             var runner = await OneAsync(conn, tx, """
                 SELECT profiles,repositories FROM runners WHERE id=$1 AND company_id=$2 AND revoked_at IS NULL FOR UPDATE
                 """, [runnerId, company], ct);
-            Require(runner is not null && runner.JsonValue("profiles").EnumerateArray().Any(p => p.Property("id").Optional() == profile),
+            Require(runner is not null && runner.JsonValue("profiles").EnumerateArray().Any(p => p.Property("id").Optional() == profile && Relay.ModelRouting.IsRunnable(p)),
                 400, "Choose a registered runner profile in this company.");
             Require(repository is null || runner!.JsonValue("repositories").EnumerateArray().Any(p => p.Optional() == repository),
                 400, "That runner does not advertise this repository.");
@@ -381,8 +385,10 @@ internal sealed class StudioApi(NpgsqlDataSource database, IWorkTracker workTrac
         await using var tx = await conn.BeginTransactionAsync(ct);
         await ExecuteAsync(conn, tx, """
             UPDATE conversation_turns
-            SET status=CASE WHEN tool_job_id IS NOT NULL AND tool_attempts<3 THEN 'queued' ELSE 'failed' END,
-                error='Conversation connection expired.',lease_token=NULL,lease_until=NULL
+            SET status=CASE WHEN chat_thread_id IS NULL AND tool_job_id IS NOT NULL AND tool_attempts<3
+                  THEN 'queued' ELSE 'failed' END,
+                error='Conversation connection expired.',lease_token=NULL,lease_until=NULL,
+                reply_failure=CASE WHEN chat_thread_id IS NOT NULL THEN 'runner_disconnected' END
             WHERE status='running' AND lease_until<now()
             """, [], ct);
         var expired = await ManyAsync(conn, tx, """
@@ -397,8 +403,24 @@ internal sealed class StudioApi(NpgsqlDataSource database, IWorkTracker workTrac
             await ActivityEngine.SetBoundStateAsync(conn, tx, ActivityEngine.Run, run.GuidValue("id"),
                 canceled ? "canceled" : "failed", new { reason = "Runner lease expired." }, ct);
         }
+        var accountBound = await ManyAsync(conn, tx, """
+            SELECT run.id,run.work_id FROM runs run JOIN runners runner ON runner.id=run.runner_id
+            WHERE run.status='queued' AND EXISTS (
+                SELECT 1 FROM jsonb_array_elements(runner.profiles) profile
+                WHERE profile->>'id'=run.profile_id AND profile->>'harness' IN ('codex','claude','copilot')
+            ) FOR UPDATE OF run SKIP LOCKED
+            """, [], ct);
+        foreach (var run in accountBound)
+        {
+            const string error = "Choose a runner profile and queue this work again.";
+            await ExecuteAsync(conn, tx, "UPDATE runs SET status='failed',error=$2 WHERE id=$1", [run["id"], error], ct);
+            await ExecuteAsync(conn, tx, "UPDATE work SET status='blocked' WHERE id=$1 AND status='queued'", [run["workId"]], ct);
+            await ActivityEngine.SetBoundStateAsync(conn, tx, ActivityEngine.Run, run.GuidValue("id"), "failed", new { error }, ct);
+        }
         var schedules = await ManyAsync(conn, tx, """
-            SELECT * FROM schedules WHERE enabled AND next_at<=now() ORDER BY next_at LIMIT 25 FOR UPDATE SKIP LOCKED
+            SELECT s.* FROM schedules s JOIN runners r ON r.id=s.runner_id AND r.revoked_at IS NULL
+            WHERE s.enabled AND s.next_at<=now() AND studio_runner_profile_available(r.profiles,s.profile_id,false)
+            ORDER BY s.next_at LIMIT 25 FOR UPDATE OF s SKIP LOCKED
             """, [], ct);
         foreach (var schedule in schedules)
         {

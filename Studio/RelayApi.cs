@@ -6,7 +6,7 @@ using static AiStudio.Sql;
 
 namespace AiStudio;
 
-public sealed class RelayApi(NpgsqlDataSource database, ICompanyContextProvider contextProvider)
+internal sealed class RelayApi(NpgsqlDataSource database, ICompanyContextProvider contextProvider, IWorkTracker workTracker)
 {
     private readonly BusinessContext _businessContext = new(contextProvider, database);
     public async Task<Dictionary<string, object?>> RunnerAsync(string token, CancellationToken ct)
@@ -32,14 +32,54 @@ public sealed class RelayApi(NpgsqlDataSource database, ICompanyContextProvider 
             {
                 id = profile.Property("id").Text("Profile", 100),
                 harness = profile.Property("harness").Text("Harness", 100),
+                nativeChatImages = profile.Property("harness").Optional() is "codex" or "routing" &&
+                    profile.Property("nativeChatImages").ValueKind == JsonValueKind.True,
+                chatReplyMode = profile.Property("chatReplyMode").Optional() switch
+                {
+                    "incremental" or "final_only" or "unsupported" => profile.Property("chatReplyMode").GetString(),
+                    _ => "unknown",
+                },
                 account = (profile.Property("account").Optional() is null ? profile.Property("id") : profile.Property("account")).Text("Account", 140),
+                sandboxMode = profile.Property("sandboxMode").Optional() is null ? null :
+                    profile.Property("sandboxMode").Choice("Sandbox mode", ProviderProfile.WorkspaceSandbox, ProviderProfile.FullAccess),
+                supportsConversation = ModelRouting.SupportsConversation(profile),
+                security = profile.Property("security").Optional(),
+                defaultEffort = RoutingProfile.Effort(profile.Property("defaultEffort")),
+                choices = ModelPreferenceTool.ReadChoices(profile),
+                usage = ReadUsage(profile.Property("usage")),
             }).ToArray();
             Require(entries.DistinctBy(profile => profile.id).Count() == entries.Length, 400, "Profile IDs must be unique.");
             var aliases = repositories.EnumerateArray().Select(alias => alias.Text("Repository alias", 120)).ToArray();
-            await ExecuteAsync(conn, null, """
+            var previousUsage = runner.JsonValue("profiles").EnumerateArray()
+                .Where(profile => profile.Property("harness").Optional() == "claude" && profile.Property("usage").ValueKind == JsonValueKind.Object)
+                .ToDictionary(profile => profile.Property("id").Text("Account"), profile => ReadUsage(profile.Property("usage")));
+            var reported = entries.Select(entry => entry.usage is null && entry.harness == "claude" &&
+                previousUsage.GetValueOrDefault(entry.id) is { } previous && previous.Windows.Any(window =>
+                    window.ResetsAt > DateTimeOffset.UtcNow.ToUnixTimeSeconds())
+                ? entry with { usage = previous } : entry).ToArray();
+            await using var heartbeat = await conn.BeginTransactionAsync(ct);
+            await ExecuteAsync(conn, heartbeat, """
                 UPDATE runners SET profiles=$2,repositories=$3,last_seen=now() WHERE id=$1 AND revoked_at IS NULL
-                """, [runner["id"], JsonSerializer.SerializeToElement(entries), JsonSerializer.SerializeToElement(aliases)], ct);
-            return new { ok = true, claimLanes = true };
+                """, [runner["id"], JsonSerializer.SerializeToElement(reported, new JsonSerializerOptions(JsonSerializerDefaults.Web)), JsonSerializer.SerializeToElement(aliases)], ct);
+            var previouslyAvailable = runner.JsonValue("profiles").EnumerateArray()
+                .Where(ModelRouting.SupportsConversation).Select(profile => profile.Property("id").Optional()).ToHashSet();
+            var restoredProfiles = reported.Where(entry => entry.supportsConversation && !previouslyAvailable.Contains(entry.id))
+                .Select(entry => entry.id).ToArray();
+            if (restoredProfiles.Length > 0)
+            {
+                var routes = await ManyAsync(conn, heartbeat, """
+                    SELECT id FROM agent_chat_routes WHERE runner_id=$1 AND profile_id=ANY($2::text[])
+                    """, [runner["id"], restoredProfiles], ct);
+                foreach (var route in routes)
+                {
+                    var agent = route.GuidValue("id");
+                    await ConversationApi.QueueAsync(conn, heartbeat, runner.GuidValue("companyId"), agent, ct);
+                    await ChatApi.CatchUpAsync(conn, heartbeat, agent, ct);
+                    await ConversationJobs.QueueResultsAsync(conn, heartbeat, agent, ct);
+                }
+            }
+            await heartbeat.CommitAsync(ct);
+            return new { ok = true, claimLanes = true, previousUsage };
         }
 
         await using var tx = await conn.BeginTransactionAsync(ct);
@@ -90,7 +130,8 @@ public sealed class RelayApi(NpgsqlDataSource database, ICompanyContextProvider 
     private async Task<object> ClaimAsync(NpgsqlConnection conn, NpgsqlTransaction tx, Dictionary<string, object?> runner, string? lane, CancellationToken ct)
     {
         Require(lane is null or "work" or "chat", 400, "Unknown runner lane.");
-        var profiles = runner.JsonValue("profiles").EnumerateArray().Select(p => p.Property("id").Text("Profile")).ToArray();
+        var profiles = runner.JsonValue("profiles").EnumerateArray().Where(ModelRouting.IsRunnable)
+            .Select(p => p.Property("id").Text("Profile")).ToArray();
         var aliases = runner.JsonValue("repositories").EnumerateArray().Select(p => p.Text("Repository")).ToArray();
         var next = lane == "chat" ? null : await OneAsync(conn, tx, """
             SELECT r.id FROM runs r JOIN work w ON w.id=r.work_id
@@ -102,14 +143,14 @@ public sealed class RelayApi(NpgsqlDataSource database, ICompanyContextProvider 
         {
             if (lane == "work") return new { run = (object?)null, conversation = (object?)null };
             var conversationProfiles = runner.JsonValue("profiles").EnumerateArray()
-                .Where(p => ConversationHarness.Supports(p.Property("harness").Optional()))
+                .Where(p => ModelRouting.SupportsConversation(p))
                 .Select(p => p.Property("id").Text("Profile")).ToArray();
             var conversation = await ConversationApi.ClaimAsync(conn, tx, runner.GuidValue("id"), conversationProfiles, contextProvider, ct);
             return new { run = (object?)null, conversation };
         }
         var run = (await OneAsync(conn, tx, """
             UPDATE runs SET status='running',lease_token=gen_random_uuid(),lease_until=now()+interval '45 seconds'
-            WHERE id=$1 RETURNING id,work_id,profile_id,lease_token,checkpoint,worker_agent_id,company_repo_alias,company_repo_revision,parent_brief
+            WHERE id=$1 RETURNING id,work_id,runner_id,profile_id,lease_token,checkpoint,worker_agent_id,company_repo_alias,company_repo_revision,parent_brief
             """, [next["id"]], ct))!;
         var work = (await OneAsync(conn, tx, "UPDATE work SET status='running' WHERE id=$1 RETURNING *", [run["workId"]], ct))!;
         var agentId = (run.GetValueOrDefault("workerAgentId") ?? work["agentId"]) as Guid?;
@@ -135,6 +176,26 @@ public sealed class RelayApi(NpgsqlDataSource database, ICompanyContextProvider 
                 Organization.DepartmentOrder(assignment), ct);
         run["messages"] = await UnreadAsync(conn, tx, work.GuidValue("companyId"), agentId, ct);
         return new { run };
+    }
+
+    private static LocalAccounts.ProviderUsage? ReadUsage(JsonElement usage)
+    {
+        if (usage.ValueKind != JsonValueKind.Object) return null;
+        var windows = usage.Property("windows");
+        var timestamp = usage.Property("checkedAt");
+        if (windows.ValueKind != JsonValueKind.Array || timestamp.ValueKind != JsonValueKind.String ||
+            !timestamp.TryGetDateTimeOffset(out var checkedAt)) return null;
+        return new(windows.EnumerateArray().Take(20).Select(window =>
+        {
+            var percent = window.Property("usedPercent");
+            var reset = window.Property("resetsAt");
+            var status = window.Property("status").Optional();
+            var model = window.Property("model").Text("Usage model", 80, false);
+            return new LocalAccounts.UsageWindow(window.Property("label").Text("Usage window", 140),
+                percent.ValueKind == JsonValueKind.Number && percent.TryGetDouble(out var value) && value is >= 0 and <= 100 ? value : null,
+                reset.ValueKind == JsonValueKind.Number && reset.TryGetInt64(out var unix) && unix is > 0 and < 253402300800 ? unix : null,
+                status is "rejected" or "allowed_warning" or "allowed" ? status : null, model.Length == 0 ? null : model);
+        }).ToArray(), null, checkedAt);
     }
 
     private static async Task<Dictionary<string, object?>> ActiveRunAsync(
@@ -170,7 +231,9 @@ public sealed class RelayApi(NpgsqlDataSource database, ICompanyContextProvider 
         if (action == "finish")
         {
             var requested = body.Property("status").Choice("Status", "succeeded", "failed", "canceled");
-            var status = run["cancelRequested"] is true ? "canceled" : requested;
+            var blocker = run.TextValue("error");
+            var status = run["cancelRequested"] is true ? "canceled"
+                : requested == "succeeded" && !string.IsNullOrEmpty(blocker) ? "failed" : requested;
             var work = await StudioApi.WorkAsync(conn, tx, run.GuidValue("workId"), false, ct);
             var acknowledged = body.Property("acknowledgedIds");
             if (status == "succeeded" && acknowledged.ValueKind != JsonValueKind.Undefined &&
@@ -178,10 +241,14 @@ public sealed class RelayApi(NpgsqlDataSource database, ICompanyContextProvider 
                 await AcknowledgeAsync(conn, tx, work.GuidValue("companyId"), agentId, acknowledged, ct);
             var result = body.Property("result").Text("Result", 300000, false);
             var error = body.Property("error").Text("Error", 20000, false);
+            if (error.Length == 0 && !string.IsNullOrEmpty(blocker)) error = blocker;
             var checkpoint = ReadCheckpoint(body);
+            var accountProfileId = body.Property("accountProfileId").Optional();
+            Require(accountProfileId is null || RoutingProfile.IsId(accountProfileId), 400, "Invalid account profile ID.");
             await ExecuteAsync(conn, tx, """
-                UPDATE runs SET status=$2,result=$3,error=$4,checkpoint=COALESCE($5::jsonb,checkpoint),lease_token=NULL,lease_until=NULL WHERE id=$1
-                """, [id, status, result, error, checkpoint], ct);
+                UPDATE runs SET status=$2,result=$3,error=$4,checkpoint=COALESCE($5::jsonb,checkpoint),
+                    account_profile_id=$6,lease_token=NULL,lease_until=NULL WHERE id=$1
+                """, [id, status, result, error, checkpoint, accountProfileId], ct);
             await ActivityEngine.SetBoundStateAsync(conn, tx, ActivityEngine.Run, id, status,
                 new { error = error.Length <= 1500 ? error : error[..1500], resultDigest = Digest(result) }, ct);
             if (status == "succeeded")
@@ -189,7 +256,8 @@ public sealed class RelayApi(NpgsqlDataSource database, ICompanyContextProvider 
                     checkpoint is { } finalCheckpoint ? finalCheckpoint : run["checkpoint"], ct);
             await ExecuteAsync(conn, tx, "UPDATE work SET status=$2 WHERE id=$1",
                 [work["id"], status == "succeeded" ? "review" : status == "failed" ? "blocked" : "canceled"], ct);
-            return new { ok = true };
+            await WorkContinuation.NotifyFinishedAsync(conn, tx, id, status, result, error, ct);
+            return new { ok = true, status };
         }
         if (action is "inbox" or "ack" or "messages") return await MessageActionAsync(conn, tx, run, action, body, ct);
         throw new ApiError(404, "Runner endpoint not found.");
@@ -213,7 +281,15 @@ public sealed class RelayApi(NpgsqlDataSource database, ICompanyContextProvider 
         var agent = (run["workerAgentId"] ?? work["agentId"]) as Guid?;
         if (action == "inbox") return new { messages = await UnreadAsync(conn, tx, company, agent, ct) };
         Require(agent.HasValue, 409, "Assign an agent before using its company tools.");
-        if (action is "chat_directory" or "chat_list" or "chat_read" or "chat_start" or "chat_send")
+        if (action is "model_options" or "model_select")
+        {
+            Require(action == "model_options" || run["cancelRequested"] is false, 409, "The run is being canceled.");
+            return await ModelPreferenceTool.ExecuteAsync(conn, tx, agent!.Value, run.GuidValue("runnerId"),
+                run.TextValue("profileId")!, action, body, ct);
+        }
+        if (action is "company_directory" or "chat_directory")
+            return await Organization.DirectoryAsync(conn, tx, company, ct);
+        if (action is "chat_list" or "chat_read" or "chat_start" or "chat_send")
         {
             if (action is "chat_start" or "chat_send") Require(run["cancelRequested"] is false, 409, "The run is being canceled.");
             return await ChatApi.AgentToolAsync(conn, tx, company, agent!.Value, action, body, ct);
@@ -258,6 +334,18 @@ public sealed class RelayApi(NpgsqlDataSource database, ICompanyContextProvider 
             return new { ok = true };
         }
         Require(run["cancelRequested"] is false, 409, "The run is being canceled.");
+        if (action == "report_blocker")
+        {
+            var clear = body.Property("clear").ValueKind == JsonValueKind.True;
+            var reason = body.Property("reason").Text("Blocker", 4500, required: !clear);
+            Require(!clear || reason.Length == 0, 400, "Clear the blocker or report a reason.");
+            await ExecuteAsync(conn, tx, "UPDATE runs SET error=$2 WHERE id=$1", [run["id"], reason], ct);
+            return new { blocked = !clear, reason };
+        }
+        if (action == PullRequestPublication.Action)
+            return await ConversationJobs.QueueWorkerPublicationAsync(conn, tx, run, work, agent!.Value, body, ct);
+        if (action == PullRequestVerification.Action)
+            return await PullRequestVerification.ReportAsync(conn, tx, workTracker, run, work, agent!.Value, body, ct);
         if (action == "request_approval")
             return await ActivityIntegrations.RequestApprovalAsync(conn, tx, company, agent!.Value, run.GuidValue("id"), body, ct);
         if (action == "record_memory")

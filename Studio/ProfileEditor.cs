@@ -16,8 +16,8 @@ internal static class ProfileEditor
 
     public static JsonObject Read(string file)
     {
-        var source = File.Exists(file) ? file : Path.Combine(AppContext.BaseDirectory, "relay", "config.example.json");
-        var settings = JsonNode.Parse(File.ReadAllText(source)) as JsonObject ??
+        var source = File.Exists(file) ? File.ReadAllText(file) : """{"profiles":[]}""";
+        var settings = JsonNode.Parse(source) as JsonObject ??
             throw new InvalidOperationException("Relay profile config must be a JSON object.");
         if (settings["profiles"] is not JsonArray)
             throw new InvalidOperationException("Relay config needs a profiles array.");
@@ -58,7 +58,7 @@ internal static class ProfileEditor
         Console.WriteLine($"Saved {id}. It will appear on the built-in runner after the configuration reloads.");
     }
 
-    public static void RenameAccount(string file, string id, string account)
+    public static void UpdateAccount(string file, string id, string? account, string? sandboxMode)
     {
         lock (WriteGate)
         {
@@ -66,7 +66,12 @@ internal static class ProfileEditor
             var profile = settings["profiles"]!.AsArray().OfType<JsonObject>().FirstOrDefault(p =>
                 (string?)p["id"] == id && (string?)p["harness"] is "codex" or "claude" or "copilot")
                 ?? throw new ApiError(404, "Account profile not found.");
-            profile["account"] = account;
+            if (sandboxMode is not null)
+            {
+                Input.Require((string?)profile["harness"] == "codex", 400, "Only Codex execution profiles support this sandbox setting.");
+                profile["sandboxMode"] = sandboxMode;
+            }
+            if (account is not null) profile["account"] = account;
             Write(file, settings);
         }
     }
@@ -74,6 +79,14 @@ internal static class ProfileEditor
     public static void MapRepository(string file, string alias, string directory)
     {
         lock (WriteGate) MapRepositoryLocked(file, alias, directory);
+    }
+
+    internal static string ResolveRepositoryPath(string file, string value)
+    {
+        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        return value.StartsWith("~/", StringComparison.Ordinal) || value.StartsWith("~\\", StringComparison.Ordinal)
+            ? Path.GetFullPath(value[2..], home)
+            : Path.GetFullPath(value, Path.GetDirectoryName(Path.GetFullPath(file))!);
     }
 
     private static void MapRepositoryLocked(string file, string alias, string directory)
@@ -87,10 +100,7 @@ internal static class ProfileEditor
         }
         if ((string?)repositories[alias] is string previous)
         {
-            var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-            var path = previous.StartsWith("~/", StringComparison.Ordinal) || previous.StartsWith("~\\", StringComparison.Ordinal)
-                ? Path.GetFullPath(previous[2..], home)
-                : Path.GetFullPath(previous, Path.GetDirectoryName(Path.GetFullPath(file))!);
+            var path = ResolveRepositoryPath(file, previous);
             var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
             if (!string.Equals(Path.TrimEndingDirectorySeparator(path), Path.TrimEndingDirectorySeparator(directory), comparison))
                 throw new ApiError(409, "The local runner already uses that alias for a different checkout. Choose a different alias or update the runner mapping.");
@@ -98,6 +108,26 @@ internal static class ProfileEditor
         }
         repositories[alias] = directory;
         Write(file, settings);
+    }
+
+    internal static object SaveRoutingProfile(string file, string id, JsonElement body)
+    {
+        lock (WriteGate)
+        {
+            var settings = Read(file);
+            var accounts = settings["profiles"]!.AsArray().OfType<JsonObject>()
+                .ToDictionary(account => (string)account["id"]!, account => (string)account["harness"]!, StringComparer.Ordinal);
+            Input.Require(!accounts.ContainsKey(id), 409, "Choose a profile ID different from an account ID.");
+            var profile = Relay.RoutingProfile.Read(body, id, accounts);
+            if (settings["routingProfiles"] is not JsonArray profiles)
+                settings["routingProfiles"] = profiles = new JsonArray();
+            var existing = profiles.OfType<JsonObject>().FirstOrDefault(profile => (string?)profile["id"] == id);
+            Input.Require(existing is not null || accounts.Count + profiles.Count < 100, 409, "This runner has reached its account and profile limit.");
+            var record = JsonSerializer.SerializeToNode(profile, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+            if (existing is null) profiles.Add(record); else profiles[profiles.IndexOf(existing)] = record;
+            Write(file, settings);
+            return profile;
+        }
     }
 
     private static void Write(string file, JsonObject settings)

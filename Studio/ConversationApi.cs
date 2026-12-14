@@ -30,8 +30,8 @@ internal static class ConversationApi
             SELECT profiles FROM runners WHERE id=$1 AND company_id=$2 AND revoked_at IS NULL FOR UPDATE
             """, [runnerId, company], ct);
         Require(runner is not null && runner.JsonValue("profiles").EnumerateArray().Any(p =>
-            p.Property("id").Optional() == profileId && ConversationHarness.Supports(p.Property("harness").Optional())),
-            400, "Choose a registered Codex, Claude Code, or Local demo conversation profile.");
+            p.Property("id").Optional() == profileId && ModelRouting.SupportsConversation(p)),
+            400, "Choose a runner profile that supports conversations.");
         await ExecuteAsync(conn, tx, """
             INSERT INTO agent_chat_routes(id,runner_id,profile_id) VALUES ($1,$2,$3)
             ON CONFLICT(id) DO UPDATE SET runner_id=EXCLUDED.runner_id,profile_id=EXCLUDED.profile_id
@@ -40,7 +40,7 @@ internal static class ConversationApi
         await ChatApi.CatchUpAsync(conn, tx, agent, ct);
         await ExecuteAsync(conn, tx, """
             UPDATE conversation_turns SET runner_id=$2,profile_id=$3
-            WHERE agent_id=$1 AND tool_job_id IS NOT NULL AND status='queued'
+            WHERE agent_id=$1 AND status='queued'
             """, [agent, runnerId, profileId], ct);
         await ConversationJobs.QueueResultsAsync(conn, tx, agent, ct);
         await tx.CommitAsync(ct);
@@ -52,7 +52,7 @@ internal static class ConversationApi
             INSERT INTO conversation_turns(agent_id,runner_id,profile_id)
             SELECT c.id,c.runner_id,c.profile_id FROM agent_chat_routes c
             JOIN runners r ON r.id=c.runner_id AND r.revoked_at IS NULL
-            WHERE c.id=$1 AND EXISTS (
+            WHERE c.id=$1 AND studio_runner_profile_available(r.profiles,c.profile_id,true) AND EXISTS (
               SELECT 1 FROM messages WHERE company_id=$2 AND to_type='agent' AND to_id=$3 AND delivered_at IS NULL
             )
             ON CONFLICT DO NOTHING
@@ -77,10 +77,15 @@ internal static class ConversationApi
         {
             var group = (await OneAsync(conn, tx, """
                 UPDATE conversation_turns SET status='running',lease_token=gen_random_uuid(),lease_until=now()+interval '45 seconds'
-                WHERE id=$1 RETURNING id,lease_token,profile_id
+                WHERE id=$1 RETURNING id,lease_token,profile_id,runner_id
                 """, [next["id"]], ct))!;
             group["agent"] = agent;
             group["replyRequested"] = next["chatReplyRequested"] is true;
+            group["streamReply"] = group["replyRequested"];
+            if (group["replyRequested"] is true)
+                group["images"] = await ManyAsync(conn, tx, """
+                    SELECT id,file_name,content_type,byte_count FROM chat_post_images WHERE post_id=$1 ORDER BY position
+                    """, [next["chatPostId"]], ct);
             group["threadTitle"] = (await OneAsync(conn, tx, "SELECT title FROM chat_threads WHERE id=$1", [thread], ct))!.TextValue("title");
             group["messages"] = await ManyAsync(conn, tx, """
                 SELECT kind AS from_type,author_name AS from_name,body,is_prompt FROM (
@@ -107,7 +112,7 @@ internal static class ConversationApi
             """, [agent["companyId"], threadAddress], ct);
         var turn = (await OneAsync(conn, tx, """
             UPDATE conversation_turns SET status='running',lease_token=gen_random_uuid(),lease_until=now()+interval '45 seconds',
-              message_ids=$2 WHERE id=$1 RETURNING id,lease_token,profile_id
+              message_ids=$2 WHERE id=$1 RETURNING id,lease_token,profile_id,runner_id
             """, [next["id"], inbox.Select(row => row.GuidValue("id")).ToArray()], ct))!;
         var scope = new ContextScope(agent.GuidValue("companyId"), agent.GuidValue("id"), false);
         var visible = await context.SearchAsync(scope, null, ct);
@@ -128,7 +133,7 @@ internal static class ConversationApi
             """, [job], ct))!;
         var claimed = (await OneAsync(conn, tx, """
             UPDATE conversation_turns SET status='running',lease_token=gen_random_uuid(),lease_until=now()+interval '45 seconds',tool_attempts=tool_attempts+1
-            WHERE id=$1 RETURNING id,lease_token,profile_id
+            WHERE id=$1 RETURNING id,lease_token,profile_id,runner_id
             """, [next["id"]], ct))!;
         var scope = new ContextScope(agent.GuidValue("companyId"), agent.GuidValue("id"), false);
         claimed["agent"] = agent;
@@ -137,6 +142,7 @@ internal static class ConversationApi
         claimed["instructions"] = await context.InstructionsAsync(scope, Organization.DepartmentOrder(agent), ct);
         if (next["chatThreadId"] is Guid thread)
         {
+            claimed["streamReply"] = true;
             claimed["threadTitle"] = (await OneAsync(conn, tx, "SELECT title FROM chat_threads WHERE id=$1", [thread], ct))!.TextValue("title");
             claimed["originalRequest"] = (await OneAsync(conn, tx, "SELECT body FROM chat_posts WHERE id=$1 AND thread_id=$2",
                 [origin["chatPostId"], thread], ct))?.TextValue("body");
@@ -179,26 +185,45 @@ internal static class ConversationApi
             await ExecuteAsync(conn, tx, "UPDATE conversation_turns SET lease_until=now()+interval '45 seconds' WHERE id=$1", [id], ct);
             return new { cancelRequested = false };
         }
+        if (action == "image")
+        {
+            Require(turn["chatReplyRequested"] is true && turn["chatPostId"] is Guid, 404, "Image not found.");
+            return await ChatPostImages.ReadAsync(conn, tx, Id(body.Property("id").Optional(), "Image"),
+                ChatPostImages.Offset(body), null, turn.GuidValue("chatPostId"), ct);
+        }
+        if (action == "reply")
+            return await ChatReplies.PublishAsync(conn, tx, id, turn, body, ct);
         Require(action == "finish", 404, "Conversation action not found.");
         var status = body.Property("status").Choice("Status", "succeeded", "failed", "canceled");
         var text = body.Property("result").Text("Reply", 20000, status == "succeeded");
+        var error = body.Property("error").Text("Error", 2000, false);
+        if (turn["chatThreadId"] is Guid thread)
+        {
+            Guid? finalPost = null;
+            if (status == "succeeded" && text != ConversationHarness.NoReply)
+            {
+                var agent = turn.GuidValue("agentId");
+                var name = (await OneAsync(conn, tx, "SELECT name FROM agents WHERE id=$1", [agent], ct))!.TextValue("name")!;
+                finalPost = await ChatApi.AddPostAsync(conn, tx, thread, "agent", agent.ToString("D"), name, text, ct);
+                await ChatApi.QueueReadingAsync(conn, tx, thread, finalPost.Value, agent, text, ct);
+            }
+            await ExecuteAsync(conn, tx, """
+                UPDATE conversation_turns SET status=$2,error=$3,lease_token=NULL,lease_until=NULL,
+                  final_chat_post_id=$4,reply_failure=CASE WHEN $2='failed' THEN 'generation_failed' END,
+                  reply_partial=CASE WHEN $2='succeeded' THEN NULL ELSE reply_partial END
+                WHERE id=$1
+                """, [id, status, error, finalPost], ct);
+            return new { ok = true };
+        }
         if (status == "canceled" && turn["toolJobId"] is Guid && turn["toolAttempts"] is int attempts && attempts < 3)
             status = "queued";
         await ExecuteAsync(conn, tx, """
             UPDATE conversation_turns SET status=$2,error=$3,lease_token=NULL,lease_until=NULL WHERE id=$1
-            """, [id, status, body.Property("error").Text("Error", 2000, false)], ct);
+            """, [id, status, error], ct);
         if (status == "succeeded")
         {
             var agent = turn.GuidValue("agentId");
             var company = turn.GuidValue("companyId");
-            if (turn["chatThreadId"] is Guid thread)
-            {
-                if (text.Equals(ConversationHarness.NoReply, StringComparison.Ordinal)) return new { ok = true };
-                var name = (await OneAsync(conn, tx, "SELECT name FROM agents WHERE id=$1", [agent], ct))!.TextValue("name")!;
-                var post = await ChatApi.AddPostAsync(conn, tx, thread, "agent", agent.ToString("D"), name, text, ct);
-                await ChatApi.QueueReadingAsync(conn, tx, thread, post, agent, text, ct);
-                return new { ok = true };
-            }
             if (turn["toolJobId"] is Guid && text.Equals(ConversationHarness.NoReply, StringComparison.Ordinal))
                 return new { ok = true };
             await ExecuteAsync(conn, tx, """

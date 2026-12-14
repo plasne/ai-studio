@@ -5,31 +5,41 @@ using static AiStudio.Sql;
 
 namespace AiStudio;
 
-internal static class IssueBrowser
+internal sealed class IssueBrowser(NpgsqlDataSource database, IWorkTracker tracker,
+    CompanyRepositories companyRepositories, Cluster cluster)
 {
     private const int PageSize = 25;
     internal sealed record Repository(string Alias, string TrackerRepository);
 
-    internal static async Task<Repository[]> RepositoriesAsync(NpgsqlConnection conn, Guid company, CancellationToken ct)
+    internal async Task<Repository[]> RepositoriesAsync(NpgsqlConnection conn, Guid company, CancellationToken ct, string? reference = null)
     {
+        var qualified = reference?.Contains('/') == true ? GitHubWorkTracker.RepositoryName(reference) : null;
+        var alias = qualified is null ? reference : null;
+        await companyRepositories.RefreshIssueSourcesAsync(cluster, conn, company, alias, ct);
         var rows = await ManyAsync(conn, null, """
             SELECT alias,tracker_repository FROM company_work_repositories
-            WHERE company_id=$1 AND tracker_repository IS NOT NULL ORDER BY alias
-            """, [company], ct);
+            WHERE company_id=$1 AND tracker_repository IS NOT NULL AND ($2::text IS NULL OR alias=$2)
+              AND ($3::text IS NULL OR lower(tracker_repository)=lower($3)) ORDER BY alias
+            """, [company, alias, qualified], ct);
         var repositories = rows.Select(row => new Repository(row.TextValue("alias")!, row.TextValue("trackerRepository")!)).ToList();
         var context = await OneAsync(conn, null, """
-            SELECT alias,path FROM company_context_locations WHERE company_id=$1
-            """, [company], ct);
-        if (context?.TextValue("alias") is string alias && repositories.All(repo => repo.Alias != alias) &&
-            await GitHubWorkTracker.RepositoryFromOriginAsync(context.TextValue("path"), ct) is { } origin)
-            repositories.Add(new Repository(alias, origin));
+            SELECT alias,path FROM company_context_locations WHERE company_id=$1 AND ($2::text IS NULL OR alias=$2)
+            """, [company, alias], ct);
+        if (context?.TextValue("alias") is string contextAlias && repositories.All(repo => repo.Alias != contextAlias) &&
+            await GitHubWorkTracker.RepositoryFromOriginAsync(context.TextValue("path"), ct) is { } origin &&
+            (qualified is null || origin.Equals(qualified, StringComparison.OrdinalIgnoreCase)))
+            repositories.Add(new Repository(contextAlias, origin));
         return repositories.ToArray();
     }
 
-    public static async Task<object> ReadAsync(NpgsqlDataSource database, IWorkTracker tracker, Guid company,
+    internal static ApiError RepositoryUnavailable(string reference) => reference.Contains('/')
+        ? new(404, $"GitHub repository {reference} is outside this company's linked repositories.")
+        : new(404, $"No linked GitHub repository matched '{reference}'. Use the Organization alias or GitHub owner/repository.");
+
+    public async Task<object> ReadAsync(Guid company,
         JsonElement body, CancellationToken ct, bool compact = false)
     {
-        var repository = body.Property("repository").Text("Repository alias", 80, required: false);
+        var repository = body.Property("repository").Text("Repository", 300, required: false);
         var status = body.Property("status").Optional() is null ? "open" : body.Property("status").Choice("Issue status", "all", "open", "closed");
         var labels = body.Property("labels");
         Require(labels.ValueKind is JsonValueKind.Undefined || labels.ValueKind == JsonValueKind.Array && labels.GetArrayLength() <= 20,
@@ -42,13 +52,13 @@ internal static class IssueBrowser
         await using (var conn = await database.OpenConnectionAsync(ct))
         {
             await Organization.RequireCompanyAsync(conn, company, ct);
-            connected = await RepositoriesAsync(conn, company, ct);
+            connected = await RepositoriesAsync(conn, company, ct, repository.Length == 0 ? null : repository);
         }
-        var sourcesToBrowse = connected.Where(source => repository.Length == 0 || source.Alias == repository).ToArray();
-        Require(repository.Length == 0 || sourcesToBrowse.Length == 1, 404, "This repository has no issue source connected.");
-        Require(!compact || sourcesToBrowse.Length > 0, 404, "There are no connected issue repositories to search.");
-        if (compact && repository.Length == 0)
-            sourcesToBrowse = sourcesToBrowse.DistinctBy(source => source.TrackerRepository, StringComparer.OrdinalIgnoreCase).ToArray();
+        if (repository.Length > 0 && connected.Length == 0) throw RepositoryUnavailable(repository);
+        Require(!compact || connected.Length > 0, 404, "There are no connected issue repositories to search.");
+        var sourcesToBrowse = repository.Length > 0 ? connected.Take(1).ToArray() : compact
+            ? connected.DistinctBy(source => source.TrackerRepository, StringComparer.OrdinalIgnoreCase).ToArray()
+            : connected;
 
         var countOnly = body.Property("countOnly").ValueKind == JsonValueKind.True;
         var pageSize = compact ? 10 : PageSize;
@@ -120,7 +130,7 @@ internal static class IssueBrowser
         };
     }
 
-    internal static async Task<object> LabelsAsync(NpgsqlConnection conn, IWorkTracker tracker, Guid company, CancellationToken ct)
+    internal async Task<object> LabelsAsync(NpgsqlConnection conn, Guid company, CancellationToken ct)
     {
         await Organization.RequireCompanyAsync(conn, company, ct);
         var repositories = await RepositoriesAsync(conn, company, ct);

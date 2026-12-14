@@ -4,20 +4,17 @@ using System.Text.RegularExpressions;
 namespace AiStudio.Relay;
 
 internal sealed record ProviderProfile(string Id, string Harness, string Account, string? Command,
-    IReadOnlyDictionary<string, string> Environment);
+    IReadOnlyDictionary<string, string> Environment, string? SandboxMode, string? Model = null, string? ReasoningEffort = null, string? Security = null, bool NativeChatImages = false, bool ChatCompletionOnly = false)
+{
+    internal const string WorkspaceSandbox = "workspace-write";
+    internal const string FullAccess = "danger-full-access";
+}
 internal sealed record RelayConfig(IReadOnlyDictionary<string, ProviderProfile> Profiles,
-    IReadOnlyDictionary<string, string> Repositories, string WorkspaceRoot);
+    IReadOnlyDictionary<string, string> Repositories, string WorkspaceRoot, IReadOnlyDictionary<string, RoutingProfile> RoutingProfiles);
 
 internal sealed class RelayConfigFile(string? profilePath)
 {
-    // Fallback also allows the published executable to run without a sample file.
-    private const string DefaultConfiguration = """
-        {
-          "profiles": [
-            {"id":"demo","harness":"demo","account":"Local demo"}
-          ]
-        }
-        """;
+    private const string DefaultConfiguration = """{"profiles":[]}""";
 
     private static readonly string[] StandardVariables =
     [
@@ -71,14 +68,20 @@ internal sealed class RelayConfigFile(string? profilePath)
         var profiles = new Dictionary<string, ProviderProfile>(StringComparer.Ordinal);
         foreach (var profile in settings.Profiles ?? [])
         {
+            if (profile.Harness == "demo" && settings.EnableDemoProfile is not true) continue;
             if (profile.Id is null || !Regex.IsMatch(profile.Id, @"\A[a-zA-Z0-9_-]{1,64}\z") || profiles.ContainsKey(profile.Id))
                 throw new InvalidOperationException("Profiles require distinct IDs containing letters, digits, underscores, or hyphens.");
             if (profile.Harness is not ("codex" or "claude" or "copilot" or "demo") || string.IsNullOrWhiteSpace(profile.Account))
                 throw new InvalidOperationException($"Profile {profile.Id} needs a supported harness and account label.");
+            if (profile.SandboxMode is not null && (profile.Harness != "codex" ||
+                profile.SandboxMode is not (ProviderProfile.WorkspaceSandbox or ProviderProfile.FullAccess)))
+                throw new InvalidOperationException($"Profile {profile.Id} has an invalid Codex execution sandbox mode.");
+            if (profile.ChatCompletionOnly && profile.Harness != "codex")
+                throw new InvalidOperationException($"Profile {profile.Id} can only enable completion-only Chat for Codex.");
+            var sandbox = profile.Harness == "codex" ? profile.SandboxMode ?? ProviderProfile.WorkspaceSandbox : null;
             profiles.Add(profile.Id, new ProviderProfile(profile.Id, profile.Harness, profile.Account, profile.Command,
-                ProcessEnvironment(profile, root)));
+                ProcessEnvironment(profile, root), sandbox, NativeChatImages: profile.Harness == "codex" && profile.NativeChatImages, ChatCompletionOnly: profile.ChatCompletionOnly));
         }
-        if (profiles.Count == 0) throw new InvalidOperationException("Define at least one relay profile.");
 
         var repositories = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var (alias, repository) in settings.Repositories ?? [])
@@ -88,7 +91,12 @@ internal sealed class RelayConfigFile(string? profilePath)
             if (!Directory.Exists(sourcePath)) throw new InvalidOperationException($"{alias} is not a Git checkout.");
             repositories.Add(alias, sourcePath);
         }
-        return new RelayConfig(profiles, repositories, LocalPath(settings.WorkspaceRoot ?? "workspaces", root));
+        var accounts = profiles.ToDictionary(entry => entry.Key, entry => entry.Value.Harness, StringComparer.Ordinal);
+        var routing = (settings.RoutingProfiles ?? []).Select(row =>
+            RoutingProfile.Read(row, Input.Text(Input.Property(row, "id"), "Profile ID", 64), accounts))
+            .ToDictionary(profile => profile.Id, StringComparer.Ordinal);
+        if (routing.Keys.Any(profiles.ContainsKey)) throw new InvalidOperationException("Routing profile IDs must differ from account IDs.");
+        return new RelayConfig(profiles, repositories, LocalPath(settings.WorkspaceRoot ?? "workspaces", root), routing);
     }
 
     private static Configuration Deserialize(string source) => JsonSerializer.Deserialize<Configuration>(source, Json)
@@ -135,7 +143,7 @@ internal sealed class RelayConfigFile(string? profilePath)
     }
 
     private sealed record Configuration(string? TokenFile, string? WorkspaceRoot,
-        Dictionary<string, string>? Repositories, Profile[]? Profiles);
+        Dictionary<string, string>? Repositories, Profile[]? Profiles, JsonElement[]? RoutingProfiles, bool? EnableDemoProfile);
     private sealed record Profile(string? Id, string? Harness, string? Account, string? Command,
-        Dictionary<string, string>? Env, string[]? CopyEnv, Dictionary<string, string>? EnvFrom);
+        Dictionary<string, string>? Env, string[]? CopyEnv, Dictionary<string, string>? EnvFrom, string? SandboxMode, bool NativeChatImages = false, bool ChatCompletionOnly = false);
 }

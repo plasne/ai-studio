@@ -1,5 +1,7 @@
 using System.Diagnostics;
 using System.Net;
+using System.Reflection;
+using System.Security.Cryptography;
 using System.Text.Json;
 using AiStudio;
 using AiStudio.Gateway;
@@ -86,7 +88,7 @@ app.Use(async (context, next) =>
     var response = context.Response;
     response.Headers["X-Content-Type-Options"] = "nosniff";
     response.Headers["Referrer-Policy"] = "no-referrer";
-    response.Headers["Content-Security-Policy"] = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'";
+    response.Headers["Content-Security-Policy"] = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'";
     try
     {
         await next(context);
@@ -120,19 +122,34 @@ if (gatewayMode)
 }
 
 if (string.IsNullOrWhiteSpace(databaseUrl)) throw new InvalidOperationException("DATABASE_URL is required. Run ./scripts/start-local.sh for local setup.");
+var assembly = typeof(StudioApi).Assembly;
+var build = new
+{
+    version = assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion,
+    id = assembly.ManifestModule.ModuleVersionId,
+    assets = new[] { "index.html", "app.js", "styles.css" }.ToDictionary(name => name, name =>
+    {
+        var path = Path.Combine(app.Environment.WebRootPath, name);
+        if (!File.Exists(path)) return null;
+        using var file = File.OpenRead(path);
+        return Convert.ToHexStringLower(SHA256.HashData(file));
+    })
+};
 await using var database = NpgsqlDataSource.Create(NpgsqlConnectionString(databaseUrl));
 await MigrateAsync(database);
 await using var cluster = await Cluster.CreateAsync(database, localOrigin, CancellationToken.None);
 var workTracker = new GitHubWorkTracker();
-var studio = new StudioApi(database, workTracker);
 var chats = new ChatApi(database);
 var organization = new Organization(database);
 var companyRepositories = new CompanyRepositories(database, profilePath);
+var issueBrowser = new IssueBrowser(database, workTracker, companyRepositories, cluster);
+var studio = new StudioApi(database, workTracker, issueBrowser);
 var contextStore = companyRepositories.CreateProvider(new PostgresContextProvider(database));
 var businessContext = new BusinessContext(contextStore, database);
-var relay = new RelayApi(database, contextStore);
+var relay = new RelayApi(database, contextStore, workTracker);
 var wake = new RunnerWake(database);
-var conversationJobs = new ConversationJobs(database, workTracker);
+var prWatches = new PullRequestWatches(database, workTracker, issueBrowser);
+var conversationJobs = new ConversationJobs(database, workTracker, issueBrowser, prWatches, workTracker);
 var accounts = new LocalAccounts(profilePath);
 var activities = new ActivityApi(database);
 var watchers = new ActivityWatchers(database);
@@ -158,7 +175,7 @@ app.Map("/api/{**remainder}", async (HttpContext http) =>
     {
         await using var conn = await database.OpenConnectionAsync(ct);
         await Sql.ExecuteAsync(conn, null, "SELECT 1", [], ct);
-        return Results.Json(new { status = "ok", runtime = "dotnet", authenticated = !string.IsNullOrEmpty(adminToken) });
+        return Results.Json(new { status = "ok", runtime = "dotnet", authenticated = !string.IsNullOrEmpty(adminToken), build });
     }
     var token = Input.Bearer(request);
     if (path == "/api/relay/events")
@@ -225,10 +242,18 @@ app.Map("/api/{**remainder}", async (HttpContext http) =>
         var accountPath = path.Split('/', StringSplitOptions.RemoveEmptyEntries);
         if (accountPath is ["api", "local-accounts"] && method == "GET")
             return Results.Json(await accounts.ListAsync(ct));
+        if (accountPath is ["api", "local-accounts", "routing-profiles"] && method == "GET")
+            return Results.Json(accounts.RoutingProfiles());
+        if (accountPath is ["api", "local-accounts", "routing-profiles", var routingProfile] && method == "PUT")
+            return Results.Json(accounts.SaveRoutingProfile(routingProfile, await ReadBodyAsync(request, ct)));
+        if (accountPath is ["api", "local-accounts", "profiles", var modelAccount, "models"] && method == "GET")
+            return Results.Json(await accounts.ModelsAsync(modelAccount, ct));
+        if (accountPath is ["api", "local-accounts", "usage"] && method == "GET")
+            return Results.Json(await accounts.UsageAsync(database, cluster.NodeId, ct));
         if (accountPath is ["api", "local-accounts", "sign-in"] && method == "POST")
             return Results.Json(accounts.Begin(await ReadBodyAsync(request, ct), app.Lifetime.ApplicationStopping));
         if (accountPath is ["api", "local-accounts", "profiles", var profile] && method == "PATCH")
-            return Results.Json(accounts.Rename(profile, await ReadBodyAsync(request, ct)));
+            return Results.Json(accounts.UpdateProfile(profile, await ReadBodyAsync(request, ct)));
         if (accountPath is ["api", "local-accounts", "sign-in", var signIn])
         {
             var id = Input.Id(signIn, "Sign-in session");
@@ -282,7 +307,7 @@ app.Map("/api/{**remainder}", async (HttpContext http) =>
 
 await app.StartAsync();
 var stop = app.Lifetime.ApplicationStopping;
-var tasks = new List<Task> { wake.ListenAsync(stop), MaintainAsync(studio, watchers, cluster, stop), conversationJobs.RunAsync(cluster, stop) };
+var tasks = new List<Task> { wake.ListenAsync(stop), MaintainAsync(studio, watchers, database, cluster, stop), conversationJobs.RunAsync(cluster, stop), prWatches.RunAsync(cluster, stop) };
 if (Env("STUDIO_LOCAL_RUNNER", "1") != "0")
     tasks.Add(RunLocalWorkersAsync(database, cluster, localOrigin, profilePath, stop));
 if (Uri.TryCreate(Environment.GetEnvironmentVariable("STUDIO_GATEWAY_URL"), UriKind.Absolute, out var gateway))
@@ -369,14 +394,15 @@ static void OpenWindow(string url)
     using var process = Process.Start(command);
 }
 
-static async Task MaintainAsync(StudioApi studio, ActivityWatchers watchers, Cluster cluster, CancellationToken ct)
+static async Task MaintainAsync(StudioApi studio, ActivityWatchers watchers, NpgsqlDataSource database, Cluster cluster, CancellationToken ct)
 {
     using var timer = new PeriodicTimer(TimeSpan.FromSeconds(2));
     while (await timer.WaitForNextTickAsync(ct))
     {
-        if (!cluster.IsLeader) continue;
         try
         {
+            await ChatImageUploads.ExpireAsync(database, ct);
+            if (!cluster.IsLeader) continue;
             await cluster.WriteAsync(async () =>
             {
                 await studio.MaintainAsync(ct);

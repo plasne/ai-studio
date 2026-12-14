@@ -5,7 +5,7 @@ using System.Text.Json;
 
 namespace AiStudio.Relay;
 
-internal sealed record HarnessOutcome(string Status, string? Result = null, string? Error = null);
+internal sealed record HarnessOutcome(string Status, string? Result = null, string? Error = null, bool ChatAccountRejected = false);
 internal sealed record RunToolsConnection(string Url, string Token);
 
 internal static class Harness
@@ -19,8 +19,9 @@ internal static class Harness
         var work = run.Work;
         var sections = new List<string>
         {
-            "Complete the assignment in this workspace and keep changes local.",
-            $"Maintain a short Markdown handoff in {handoffFile}. Update it when progress changes and before finishing. Include current state, checks and results, blockers, and the next action. Link to evidence instead of copying logs. Keep credentials out of the handoff."
+            "Complete the assignment in this workspace. Push authorized changes, then use pr_create with the requested reviewer to publish a pull request or request re-review of an existing one. Respect repository approval requirements.",
+            "For an independent pull request verification assignment, check out the specified commit and call pr_report_verification with your outcome and reproducible evidence before finishing.",
+            $"Maintain a short Markdown handoff in {handoffFile}. Update it when progress changes and before finishing. Include current state, checks and results, blockers, and the next action. Link to evidence instead of copying logs. If you cannot complete the assigned deliverable, save the checkpoint and call report_blocker with the concrete cause. Keep credentials out of the handoff."
         };
         if (sparseCheckout)
             sections.Add("This worktree uses sparse checkout. A missing directory may still be tracked. If shell access is available, use `git sparse-checkout list` to inspect the scope and `git sparse-checkout add -- <directory>` to include a required directory before editing it. Otherwise ask the operator to expand the repository's checkout settings.");
@@ -30,7 +31,7 @@ internal static class Harness
         {
             sections.Add("Call context_index first to confirm your assignment and find required policy references. Follow the policies supplied at session start and escalate conflicts before acting. Use context_search and context_get for relevant background. Verify implementation details in the work repository. Use record_memory for a reusable team lesson and propose_policy_change to request a policy edit.");
             sections.Add("Use directory to find agent IDs, messages to contact agents or the operator, and inbox and ack to read and acknowledge messages. Use request_approval when a workflow requires a decision.");
-            sections.Add("Use chat_directory and chat_start to start a conversation with people, or chat_list, chat_read, and chat_send to continue an existing group chat.");
+            sections.Add("Use company_directory and chat_start to start a conversation with people, or chat_list, chat_read, and chat_send to continue an existing group chat.");
             sections.Add($"Agent: {agent.Name} ({agent.Role ?? "agent"})\nResponsibilities: {Excerpt(agent.Responsibilities, 1500)}");
         }
         if (!string.IsNullOrWhiteSpace(work.TrackerUrl))
@@ -75,9 +76,9 @@ internal static class Harness
         var (command, flags, readStdin) = profile.Harness switch
         {
             "codex" => ("codex", new[] { "--ask-for-approval", "never", "exec", "--json", "--sandbox",
-                "workspace-write", "--skip-git-repo-check", "-" }, true),
+                profile.SandboxMode ?? ProviderProfile.WorkspaceSandbox, "--skip-git-repo-check", "-" }, true),
             "claude" => ("claude", new[] { "--print", "--output-format", "stream-json", "--verbose",
-                "--permission-mode", "acceptEdits" }, true),
+                "--permission-mode", profile.Security switch { "restricted" => "dontAsk", "full-access" => "bypassPermissions", _ => "acceptEdits" } }, true),
             "copilot" => ("copilot", new[] { "--trust-folder", "--no-ask-user", "--allow-tool=write", "--deny-tool=shell", "--prompt" }, false),
             _ => throw new InvalidOperationException("Unknown agent harness.")
         };
@@ -97,6 +98,18 @@ internal static class Harness
         if (tools is not null)
         {
             foreach (var argument in McpOptions(profile.Harness)) info.ArgumentList.Add(argument);
+            if (profile.Harness == "codex")
+            {
+                info.ArgumentList.Add("-c");
+                info.ArgumentList.Add("mcp_servers.ai_studio.tools.pr_create.approval_mode=\"approve\"");
+                info.ArgumentList.Add("-c");
+                info.ArgumentList.Add("mcp_servers.ai_studio.tools.model_select.approval_mode=\"approve\"");
+                foreach (var tool in new[] { "report_blocker", "chat_send", "request_approval", PullRequestVerification.Action })
+                {
+                    info.ArgumentList.Add("-c");
+                    info.ArgumentList.Add($"mcp_servers.ai_studio.tools.{tool}.approval_mode=\"approve\"");
+                }
+            }
             info.Environment[ToolsUrlVariable] = tools.Url;
             info.Environment[ToolsTokenVariable] = tools.Token;
         }
@@ -117,6 +130,25 @@ internal static class Harness
             {
                 instructionDirectory = Directory.CreateTempSubdirectory("ai-studio-instructions-");
             }
+        }
+        foreach (var flag in ModelRouting.Arguments(profile)) info.ArgumentList.Add(flag);
+        if (profile.Harness == "claude" && profile.Security is "restricted" or "workspace" or "full-access")
+        {
+            if (profile.Security is "restricted" or "workspace")
+            {
+                info.ArgumentList.Add("--tools");
+                info.ArgumentList.Add(profile.Security == "restricted" ? "" : "Read,Grep,Glob,Edit,Write,MultiEdit,Bash");
+                info.ArgumentList.Add("--setting-sources");
+                info.ArgumentList.Add(profile.Security == "workspace" ? "" : "user");
+            }
+            if (profile.Security == "restricted") info.ArgumentList.Add("--restricted");
+            info.ArgumentList.Add("--settings");
+            info.ArgumentList.Add(profile.Security switch
+            {
+                "workspace" => """{"disableAllHooks":true,"disableClaudeAiConnectors":true,"permissions":{"blockWritesOutsideWorkingDirectories":true},"sandbox":{"enabled":true,"failIfUnavailable":true,"autoAllowBashIfSandboxed":true,"allowUnsandboxedCommands":false}}""",
+                "full-access" => """{"sandbox":{"enabled":false}}""",
+                _ => """{"disableAllHooks":true,"disableClaudeAiConnectors":true}"""
+            });
         }
         // Claude's variadic --mcp-config must be followed by another flag. Those arguments precede the harness flags.
         foreach (var flag in flags) info.ArgumentList.Add(flag);
@@ -189,7 +221,7 @@ internal static class Harness
             output(new string(buffer, 0, read), fromStdout);
     }
 
-    internal static string[] McpOptions(string harness)
+    internal static string[] McpOptions(string harness, string? chatToolMarker = null)
     {
         var executable = Environment.ProcessPath ?? throw new InvalidOperationException("Cannot determine the AI Studio executable.");
         var arguments = Path.GetFileNameWithoutExtension(executable) == "dotnet"
@@ -207,6 +239,7 @@ internal static class Harness
         if (harness == "claude")
         {
             var env = new Dictionary<string, string> { [ToolsUrlVariable] = "${" + ToolsUrlVariable + "}", [ToolsTokenVariable] = "${" + ToolsTokenVariable + "}" };
+            if (chatToolMarker is not null) env[StudioMcp.ChatToolMarkerVariable] = chatToolMarker;
             var config = new { mcpServers = new { ai_studio = new { command = executable, args = arguments, env } } };
             return ["--strict-mcp-config", "--mcp-config", JsonSerializer.Serialize(config), "--allowedTools=mcp__ai_studio"];
         }

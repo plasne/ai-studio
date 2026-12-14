@@ -135,6 +135,8 @@ CREATE TABLE IF NOT EXISTS sync_receipts (
 
 ALTER TABLE sync_identity ADD COLUMN IF NOT EXISTS cluster_id uuid;
 
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS account_profile_id text;
+ALTER TABLE agents ADD COLUMN IF NOT EXISTS model_preferences jsonb NOT NULL DEFAULT '{}'::jsonb;
 ALTER TABLE agents ADD COLUMN IF NOT EXISTS execution_worker boolean NOT NULL DEFAULT false;
 ALTER TABLE agents ADD COLUMN IF NOT EXISTS execution_work_id uuid;
 CREATE UNIQUE INDEX IF NOT EXISTS one_execution_worker_per_assignment ON agents(parent_id, execution_work_id)
@@ -176,6 +178,18 @@ CREATE TABLE IF NOT EXISTS conversation_turns (
   created_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS conversation_runner ON conversation_turns(runner_id,created_at) WHERE status='queued';
+
+CREATE OR REPLACE FUNCTION studio_runner_profile_available(profiles jsonb, wanted text, conversation boolean)
+RETURNS boolean LANGUAGE sql IMMUTABLE AS $$
+    SELECT EXISTS (
+        SELECT 1 FROM jsonb_array_elements(profiles) profile
+        WHERE profile->>'id'=wanted AND (profile->>'harness'='demo' OR (
+            profile->>'harness'='routing' AND (
+                NOT conversation OR profile->'supportsConversation'='true'::jsonb
+            )
+        ))
+    )
+$$;
 
 CREATE OR REPLACE FUNCTION studio_notify_work() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE scope_id uuid;
@@ -361,6 +375,8 @@ CREATE TABLE IF NOT EXISTS chat_members (
   UNIQUE(thread_id,kind,participant)
 );
 CREATE INDEX IF NOT EXISTS chat_member_lookup ON chat_members(kind,participant,thread_id);
+ALTER TABLE chat_members ADD COLUMN IF NOT EXISTS hidden_through_at timestamptz;
+ALTER TABLE chat_members ADD COLUMN IF NOT EXISTS hidden_through_post uuid;
 CREATE TABLE IF NOT EXISTS chat_posts (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   thread_id uuid NOT NULL REFERENCES chat_threads,
@@ -371,8 +387,59 @@ CREATE TABLE IF NOT EXISTS chat_posts (
   created_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
 CREATE INDEX IF NOT EXISTS chat_post_history ON chat_posts(thread_id,created_at DESC,id DESC);
+ALTER TABLE chat_members ADD COLUMN IF NOT EXISTS hidden_at timestamptz;
+CREATE TABLE IF NOT EXISTS chat_operations (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  company_id uuid NOT NULL REFERENCES companies,
+  actor text NOT NULL,
+  operation_id uuid NOT NULL,
+  fingerprint text NOT NULL,
+  result jsonb NOT NULL,
+  UNIQUE(company_id,actor,operation_id)
+);
+
+-- Local staging expires independently of the replicated chat tables.
+CREATE TABLE IF NOT EXISTS chat_image_uploads (
+  company_id uuid NOT NULL,
+  actor text NOT NULL,
+  id uuid NOT NULL,
+  destination_id uuid NOT NULL,
+  destination_kind text NOT NULL CHECK (destination_kind IN ('draft','thread')),
+  file_name text NOT NULL,
+  content_type text NOT NULL CHECK (content_type IN ('image/png','image/jpeg','image/webp')),
+  byte_count integer NOT NULL CHECK (byte_count BETWEEN 1 AND 10000000),
+  contents bytea NOT NULL DEFAULT '',
+  expires_at timestamptz NOT NULL,
+  PRIMARY KEY (company_id,actor,id),
+  CHECK (octet_length(contents) <= byte_count)
+);
+CREATE INDEX IF NOT EXISTS chat_image_upload_scope
+  ON chat_image_uploads(company_id,actor,destination_id,destination_kind);
+CREATE INDEX IF NOT EXISTS chat_image_upload_expiry ON chat_image_uploads(expires_at);
 ALTER TABLE chat_posts ADD COLUMN IF NOT EXISTS wake_agents uuid[] NOT NULL DEFAULT '{}';
 ALTER TABLE chat_posts ADD COLUMN IF NOT EXISTS reply_agents uuid[] NOT NULL DEFAULT '{}';
+
+CREATE TABLE IF NOT EXISTS chat_post_receipts (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  company_id uuid NOT NULL REFERENCES companies,
+  actor text NOT NULL,
+  operation_id uuid NOT NULL,
+  fingerprint text NOT NULL,
+  thread_id uuid NOT NULL REFERENCES chat_threads,
+  post_id uuid NOT NULL UNIQUE REFERENCES chat_posts,
+  UNIQUE(company_id,actor,operation_id)
+);
+
+ALTER TABLE chat_post_receipts ADD COLUMN IF NOT EXISTS first_message boolean NOT NULL DEFAULT false;
+DO $$
+BEGIN
+  IF to_regclass('chat_first_messages') IS NOT NULL THEN
+    INSERT INTO chat_post_receipts(company_id,actor,operation_id,fingerprint,thread_id,post_id,first_message)
+      SELECT company_id,actor,operation_id,fingerprint,thread_id,post_id,true FROM chat_first_messages
+      ON CONFLICT DO NOTHING;
+  END IF;
+END
+$$;
 
 ALTER TABLE conversation_turns ADD COLUMN IF NOT EXISTS chat_thread_id uuid REFERENCES chat_threads;
 ALTER TABLE conversation_turns ADD COLUMN IF NOT EXISTS chat_post_id uuid REFERENCES chat_posts;
@@ -407,3 +474,101 @@ CREATE UNIQUE INDEX IF NOT EXISTS conversation_tool_completion ON conversation_t
 DROP INDEX IF EXISTS conversation_active_direct_agent;
 CREATE UNIQUE INDEX IF NOT EXISTS conversation_active_direct_request ON conversation_turns(agent_id)
   WHERE status IN ('queued','running') AND chat_thread_id IS NULL AND tool_job_id IS NULL;
+
+CREATE TABLE IF NOT EXISTS pull_request_watches (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  agent_id uuid NOT NULL REFERENCES agents,
+  scope_id uuid NOT NULL,
+  origin_turn_id uuid NOT NULL REFERENCES conversation_turns,
+  repository text NOT NULL,
+  number integer NOT NULL CHECK (number > 0),
+  interval_seconds integer NOT NULL CHECK (interval_seconds BETWEEN 30 AND 3600),
+  active boolean NOT NULL,
+  next_at timestamptz NOT NULL,
+  snapshot jsonb NOT NULL,
+  UNIQUE(agent_id,scope_id,repository,number)
+);
+CREATE INDEX IF NOT EXISTS pull_request_watch_due ON pull_request_watches(next_at) WHERE active;
+
+ALTER TABLE chat_posts ADD COLUMN IF NOT EXISTS work_delegation jsonb;
+
+ALTER TABLE roles ADD COLUMN IF NOT EXISTS worker_eligible boolean;
+
+-- Nullable metadata lets older cluster snapshots populate conversation_turns without these fields.
+ALTER TABLE conversation_turns ADD COLUMN IF NOT EXISTS reply_attempt integer;
+ALTER TABLE conversation_turns ADD COLUMN IF NOT EXISTS reply_sequence integer;
+ALTER TABLE conversation_turns ADD COLUMN IF NOT EXISTS reply_revision integer;
+ALTER TABLE conversation_turns ADD COLUMN IF NOT EXISTS reply_partial text;
+ALTER TABLE conversation_turns ADD COLUMN IF NOT EXISTS reply_events jsonb;
+ALTER TABLE conversation_turns ADD COLUMN IF NOT EXISTS reply_failure text;
+ALTER TABLE conversation_turns ADD COLUMN IF NOT EXISTS reply_finished_at timestamptz;
+ALTER TABLE conversation_turns ADD COLUMN IF NOT EXISTS reply_retry_blocked boolean;
+ALTER TABLE conversation_turns ADD COLUMN IF NOT EXISTS final_chat_post_id uuid REFERENCES chat_posts;
+CREATE INDEX IF NOT EXISTS conversation_thread_replies ON conversation_turns(chat_thread_id,created_at DESC,id)
+  WHERE chat_reply_requested OR tool_job_id IS NOT NULL;
+
+CREATE OR REPLACE FUNCTION studio_chat_reply_state(turn_status text, partial text, final_post uuid, sequence integer)
+RETURNS text LANGUAGE sql IMMUTABLE AS $$
+  SELECT CASE turn_status
+    WHEN 'running' THEN CASE WHEN COALESCE(partial,'')='' THEN 'working' ELSE 'responding' END
+    WHEN 'succeeded' THEN CASE WHEN final_post IS NOT NULL OR sequence IS NULL THEN 'completed' ELSE 'no_reply' END
+    ELSE turn_status
+  END
+$$;
+
+CREATE OR REPLACE FUNCTION studio_capture_chat_reply() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+  previous_text text := COALESCE(OLD.reply_partial,'');
+  next_text text := COALESCE(NEW.reply_partial,'');
+  text_update text;
+  text_mode text;
+  history jsonb := COALESCE(OLD.reply_events,'[]'::jsonb);
+BEGIN
+  IF (OLD.status, OLD.reply_attempt, previous_text, OLD.final_chat_post_id, OLD.reply_failure)
+    IS NOT DISTINCT FROM (NEW.status, NEW.reply_attempt, next_text, NEW.final_chat_post_id, NEW.reply_failure) THEN
+    RETURN NEW;
+  END IF;
+
+  IF NEW.status IS DISTINCT FROM OLD.status THEN
+    NEW.reply_finished_at := CASE WHEN NEW.status IN ('succeeded','failed','canceled') THEN now() END;
+  END IF;
+  NEW.reply_sequence := COALESCE(OLD.reply_sequence,0)+1;
+  IF previous_text <> next_text THEN
+    IF starts_with(next_text,previous_text) AND OLD.reply_attempt IS NOT DISTINCT FROM NEW.reply_attempt THEN
+      text_mode := 'append';
+      text_update := substr(next_text,char_length(previous_text)+1);
+    ELSE
+      text_mode := 'replace';
+      text_update := next_text;
+    END IF;
+  END IF;
+  IF jsonb_array_length(history) >= 32 THEN
+    history := history - 0;
+  END IF;
+  NEW.reply_events := history || jsonb_build_array(jsonb_build_object(
+    'sequence',NEW.reply_sequence,'attempt',COALESCE(NEW.reply_attempt,1),
+    'state',studio_chat_reply_state(NEW.status,next_text,NEW.final_chat_post_id,NEW.reply_sequence),
+    'textMode',text_mode,'text',text_update,'finalPostId',NEW.final_chat_post_id,'failureCode',NEW.reply_failure));
+  RETURN NEW;
+END $$;
+
+DROP TRIGGER IF EXISTS studio_chat_reply_event ON conversation_turns;
+CREATE TRIGGER studio_chat_reply_event
+  BEFORE UPDATE OF status,reply_attempt,reply_partial,final_chat_post_id,reply_failure ON conversation_turns
+  FOR EACH ROW WHEN (NEW.chat_thread_id IS NOT NULL AND (NEW.chat_reply_requested OR NEW.tool_job_id IS NOT NULL))
+  EXECUTE FUNCTION studio_capture_chat_reply();
+
+-- The metadata follows Chat history snapshots. The data is copied in bounded chunks.
+CREATE TABLE IF NOT EXISTS chat_post_images (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  post_id uuid NOT NULL REFERENCES chat_posts ON DELETE CASCADE,
+  position integer NOT NULL CHECK (position BETWEEN 1 AND 4),
+  file_name text NOT NULL,
+  content_type text NOT NULL,
+  byte_count integer NOT NULL CHECK (byte_count BETWEEN 1 AND 10000000),
+  UNIQUE(post_id,position)
+);
+CREATE TABLE IF NOT EXISTS chat_image_contents (
+  id uuid PRIMARY KEY,
+  contents bytea NOT NULL CHECK (octet_length(contents) BETWEEN 1 AND 10000000)
+);

@@ -12,6 +12,8 @@ internal static partial class ActivityEngine
     private static readonly JsonElement Empty = JsonSerializer.SerializeToElement(new { });
     internal const string Run = "run";
     internal const string RunReview = "run-review";
+    internal const string PullRequestReview = "pull-request-review";
+    internal const string PullRequestUpdate = "pull-request-update";
     internal const string PolicyChange = "policy-change";
 
     [GeneratedRegex(@"^[a-z][a-z0-9-]{0,59}$", RegexOptions.CultureInvariant)]
@@ -24,7 +26,7 @@ internal static partial class ActivityEngine
     {
         var value = input.Text("Activity type", 60);
         Require(Identifier().IsMatch(value), 400, "Use lowercase words and hyphens for the activity type.");
-        Require(!generic || value is not (Run or RunReview or PolicyChange), 400, "That activity type is created by its built-in integration.");
+        Require(!generic || value is not (Run or RunReview or PolicyChange or PullRequestUpdate or PullRequestReview), 400, "That activity type is created by its built-in integration.");
         return value;
     }
 
@@ -50,7 +52,7 @@ internal static partial class ActivityEngine
     internal static async Task<Dictionary<string, object?>> CreateAsync(NpgsqlConnection conn, NpgsqlTransaction tx,
         Guid company, Guid? team, string kind, Subject subject, string sourceType, Guid? sourceId, CancellationToken ct)
     {
-        var workflow = kind == Run ? null : await OneAsync(conn, tx, """
+        var workflow = kind is Run or PullRequestUpdate or PullRequestReview ? null : await OneAsync(conn, tx, """
             SELECT id,steps FROM activity_workflows WHERE company_id=$1 AND kind=$2 AND active AND
                 (team_id=$3 OR team_id IS NULL)
             ORDER BY (team_id IS NULL) LIMIT 1
