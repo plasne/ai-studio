@@ -41,15 +41,19 @@ internal static class ChatScenario
         var runner = await peer.CallAsync(companyPath + "/runners", new { name = "Group chat runner" });
         var runnerId = runner.Id();
         var runnerToken = runner.Text("token");
-        await peer.CallAsync("/relay/heartbeat", new
+        var advertisement = new
         {
-            profiles = new[]
+            profiles = new object[]
             {
                 new { id = "demo", harness = "demo", account = "Demo" },
-                new { id = "codex-chat", harness = "codex", account = "Codex chat account" }
+                new { id = "codex-chat", harness = "codex", account = "Codex chat account" },
+                new { id = "routing-chat", harness = "routing", account = "Routing profile", supportsConversation = true,
+                    choices = new[] { new { model = "fixture-model", harness = "codex", accountId = "codex-chat",
+                        account = "Codex chat account", reservePercent = 10 } } }
             },
             repositories = new[] { "product" }
-        }, token: runnerToken);
+        };
+        await peer.CallAsync("/relay/heartbeat", advertisement, token: runnerToken);
         foreach (var agent in agents)
             await peer.CallAsync(companyPath + $"/agents/{agent:D}/conversation", new { runnerId, profileId = "demo" });
 
@@ -82,7 +86,7 @@ internal static class ChatScenario
         var run = (await peer.CallAsync("/relay/claim", new { }, token: runnerToken)).GetProperty("run");
         var tool = $"/run-tools/{run.Id():D}";
         var leaseToken = run.Text("leaseToken");
-        var directory = await peer.CallAsync(tool + "/chat_directory", new { }, token: leaseToken);
+        var directory = await peer.CallAsync(tool + "/company_directory", new { }, token: leaseToken);
         Check(directory.Records("people").Any(item => item.Text("name") == "Alex"), "Agents can look up people to invite.");
         var reachable = await peer.CallAsync(tool + "/chat_list", new { }, token: leaseToken);
         Check(reachable.Records("threads").Single().Id() == thread, "A worker can see its parent agent's threads.");
@@ -116,12 +120,14 @@ internal static class ChatScenario
         var older = await peer.CallAsync(group + "?before=" + latest.Text("older"), token: guestToken);
         Check(older.Records("posts").First().Text("body").StartsWith("@Reviewer Can you", StringComparison.Ordinal),
             "Earlier messages remain available.");
-        await peer.CallAsync(companyPath + $"/agents/{agents[0]:D}/conversation", new { runnerId, profileId = "codex-chat" });
+        await peer.CallAsync(companyPath + $"/agents/{agents[0]:D}/conversation", new { runnerId, profileId = "codex-chat" },
+            expected: HttpStatusCode.BadRequest);
+        await peer.CallAsync(companyPath + $"/agents/{agents[0]:D}/conversation", new { runnerId, profileId = "routing-chat" });
         var direct = (await peer.CallAsync(chats, new { title = "Direct conversation", agents = new[] { agents[0] } })).Id();
         await peer.CallAsync($"{chats}/{direct:D}", new { body = "Hello?" });
         var directReply = await ClaimAsync();
         Check(directReply.GetProperty("agent").Id() == agents[0] && directReply.GetProperty("replyRequested").GetBoolean() &&
-            directReply.Text("profileId") == "codex-chat", "A one-to-one message requests a reply and is claimed with the selected Codex profile.");
+            directReply.Text("profileId") == "routing-chat", "A one-to-one message requests a reply and is claimed with the selected Codex profile.");
         await FinishAsync(directReply, "Hello.");
         Check((await peer.CallAsync($"{chats}/{direct:D}")).Records("posts").Count() == 2,
             "The one-to-one reply appears in the chat.");
@@ -131,16 +137,78 @@ internal static class ChatScenario
         await FinishAsync(directRead, "NO_REPLY");
         Check((await peer.CallAsync($"{chats}/{direct:D}")).Records("posts").Count() == 3,
             "An agent can choose to pass even when a reply was requested.");
+
+        var firstMessage = new { title = "Release follow-up", body = "First message", people = new[] { person }, operationId = Guid.NewGuid() };
+        var created = await Task.WhenAll(peer.CallAsync(chats, firstMessage), peer.CallAsync(chats, firstMessage));
+        Check(created[0].Id() == created[1].Id() && created[0].Id("postId") == created[1].Id("postId"),
+            "Concurrent retries of a first message resolve to the same thread and post.");
+        var followUp = $"{chats}/{created[0].Id():D}";
+        var sentMessage = new { body = "A follow-up", operationId = Guid.NewGuid() };
+        var sent = await peer.CallAsync(followUp, sentMessage);
+        Check((await peer.CallAsync(followUp, sentMessage)).Id() == sent.Id(), "A retried message is sent once.");
+        await peer.CallAsync(followUp, new { body = "Different content", sentMessage.operationId }, expected: HttpStatusCode.Conflict);
+        await peer.CallAsync(followUp + "/hide", new { lastSeen = sent.Id(), operationId = Guid.NewGuid() });
+        Check(!(await peer.CallAsync(chats)).Records("threads").Any(item => item.Id() == created[0].Id()),
+            "Hide for me removes the thread from the operator's chat list.");
+        Check((await peer.CallAsync(followUp, token: guestToken)).Records("posts").Count() == 2,
+            "The other member retains the shared history.");
+        await peer.CallAsync(followUp, new { body = "New activity" }, token: guestToken);
+        Check((await peer.CallAsync(chats)).Records("threads").Any(item => item.Id() == created[0].Id()),
+            "A post from another member restores the chat to the list.");
+        await peer.CallAsync("/relay/heartbeat", new { profiles = Array.Empty<object>(), advertisement.repositories }, token: runnerToken);
+        await peer.CallAsync($"{chats}/{direct:D}", new { body = "Please answer after the profile returns." });
+        Check((await ClaimAsync()).ValueKind == JsonValueKind.Null, "A missing runner profile leaves the request waiting.");
+        await peer.CallAsync("/relay/heartbeat", advertisement, token: runnerToken);
+        var restored = await ClaimAsync();
+        Check(restored.Records("messages").Any(message => message.Text("body") == "Please answer after the profile returns."),
+            "Re-advertising the configured profile wakes the agent without another operator message.");
+        await FinishAsync(restored, "NO_REPLY");
         if (verifyBackgroundTools) await VerifyBackgroundToolsAsync();
+        if (Environment.GetEnvironmentVariable("STUDIO_RELAY_WORK_SLOTS") == "2") await VerifyConcurrentWorkAsync();
         Console.WriteLine("PASS: group chat membership, agent tools, wake and mention routing, and durable history.");
+
+        async Task VerifyConcurrentWorkAsync()
+        {
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+            Guid builtIn;
+            while (true)
+            {
+                var candidate = (await peer.CallAsync(companyPath)).Records("runners").FirstOrDefault(item =>
+                    item.GetProperty("builtIn").GetBoolean() && item.Records("profiles").Any(profile => profile.Text("id") == "demo"));
+                if (candidate.ValueKind != JsonValueKind.Undefined)
+                {
+                    builtIn = candidate.Id();
+                    break;
+                }
+                await Task.Delay(50, deadline.Token);
+            }
+
+            var ids = new List<Guid>();
+            foreach (var title in new[] { "Parallel work A", "Parallel work B" })
+                ids.Add((await peer.CallAsync(companyPath + "/work", new { title })).Id());
+            await Task.WhenAll(ids.Select(id => peer.CallAsync($"/work/{id:D}/run", new { runnerId = builtIn, profileId = "demo" })));
+            var ranTogether = false;
+            while (true)
+            {
+                var work = await Task.WhenAll(ids.Select(id => peer.CallAsync($"/work/{id:D}")));
+                var statuses = work.Select(item => item.Records("runs").Single().Text("status")).ToArray();
+                ranTogether |= statuses.All(status => status == "running");
+                if (statuses.All(status => status == "succeeded")) break;
+                Check(statuses.All(status => status is "running" or "queued" or "succeeded"), "Both parallel runs keep their independent leases.");
+                await Task.Delay(50, deadline.Token);
+            }
+            Check(ranTogether, "The runner executes both work items concurrently and finishes each once.");
+            Console.WriteLine("PASS: two independent work runs execute concurrently on one runner.");
+        }
 
         async Task VerifyBackgroundToolsAsync()
         {
             var organization = companyPath + "/organization";
             var engineering = (await peer.CallAsync(organization + "/departments", new { name = "Engineering" })).Id();
             var team = (await peer.CallAsync(organization + "/teams", new { name = "Product", departmentId = engineering })).Id();
-            var coordinator = (await peer.CallAsync(organization + "/roles", new { name = "Product Owner", departmentId = engineering })).Id();
+            var coordinator = (await peer.CallAsync(organization + "/roles", new { name = "Product Owner", departmentId = engineering, workerEligible = false })).Id();
             var engineer = (await peer.CallAsync(organization + "/roles", new { name = "Software Engineer", departmentId = engineering })).Id();
+            var tester = (await peer.CallAsync(organization + "/roles", new { name = "Tester", departmentId = engineering })).Id();
             var otherDepartment = (await peer.CallAsync(organization + "/departments", new { name = "Other department" })).Id();
             var unrelated = (await peer.CallAsync(organization + "/roles", new { name = "Other role", departmentId = otherDepartment })).Id();
             await peer.CallAsync(organization + $"/agents/{agents[0]:D}",
@@ -157,15 +225,18 @@ internal static class ChatScenario
             {
                 title = "Product team policy", kind = "policy", body = "Record implementation evidence.", scopeTeamId = team
             });
-            var checkout = await peer.MakeRepositoryAsync("product-checkout", "git@github.com:example/product.git", commit: false);
+            var checkout = await peer.MakeRepositoryAsync("product", commit: false);
             var repositoryPath = companyPath + "/work-repositories";
             var linked = await peer.CallAsync(repositoryPath, new { path = checkout });
             Check(linked.Text("alias") == "product" &&
                 (await peer.CallAsync(companyPath)).Records("issueRepositories")
-                    .Any(repository => repository.Text("alias") == "product" && repository.Text("trackerRepository") == "example/product"),
-                "Linking an uncommitted repository by folder alone infers the alias and GitHub origin.");
+                    .All(repository => repository.Text("alias") != "product"),
+                "Linking an uncommitted repository without a remote records the checkout.");
             await peer.CallAsync(repositoryPath, new { path = checkout }, expected: HttpStatusCode.Conflict);
             await peer.CallAsync(repositoryPath, new { alias = "product", path = checkout });
+            await peer.CallAsync(companyPath + "/issue-browser", new { repository = "product" }, expected: HttpStatusCode.NotFound);
+            await File.AppendAllTextAsync(Path.Combine(checkout, ".git", "config"),
+                "\n[remote \"upstream\"]\n\turl = git@github.com:example/product.git\n");
             var directPath = $"{chats}/{direct:D}";
             await peer.CallAsync(directPath, new { body = "How much work is available?" });
             var lookup = await ClaimAsync();
@@ -188,11 +259,15 @@ internal static class ChatScenario
                 resumed.Text("originalRequest").Contains("How much work is available") &&
                 resumed.Records("messages").Any(message => message.Text("body") == "I can still talk."),
                 "Completion rehydrates the same agent with the original request, exact count, and newer history.");
+            Check((await peer.CallAsync(companyPath)).Records("repositories")
+                    .Any(repository => repository.Text("alias") == "product" && repository.Text("trackerRepository") == "example/product"),
+                "An issue lookup rediscovers a GitHub upstream that was added after linking and persists it.");
             await FinishAsync(resumed, "246 open issues.");
             Check((await peer.CallAsync(directPath)).Records("posts").Last().Text("body") == "246 open issues.",
                 "The result is posted back to the originating chat.");
 
-            var newIssue = new { repository = "product", title = "Redesign the chat", body = "Include a compact layout.", labels = new[] { "design" } };
+            var newIssue = new { repository = "product", title = "Redesign the chat", body = "Include a compact layout.",
+                workKey = "chat/design", labels = new[] { "design" } };
             await peer.CallAsync(group, new { body = "@Reviewer Create a GitHub issue." }, token: guestToken);
             var guestRequest = await ClaimAsync();
             await CallToolAsync(guestRequest, "issue_create", newIssue, HttpStatusCode.Forbidden);
@@ -214,19 +289,37 @@ internal static class ChatScenario
                 item.TryGetProperty("trackerUrl", out var url) && url.ValueKind == JsonValueKind.String && url.GetString()!.EndsWith("/43")),
                 "Filing an issue does not create an AI Studio run record.");
             await FinishAsync(created, "I opened issue #43.");
+            await peer.CallAsync(directPath, new { body = "Check that the redesign issue was filed." });
+            var resolveIssue = await ClaimAsync();
+            await CallToolAsync(resolveIssue, "issue_create", new
+            {
+                repository = "EXAMPLE/Product", title = "New wording for the chat redesign",
+                newIssue.workKey, body = "Rephrased description."
+            });
+            await FinishAsync(resolveIssue, "NO_REPLY");
+            var reusedIssueTurn = await WaitForChatAsync();
+            var reusedIssue = reusedIssueTurn.GetProperty("toolResult").GetProperty("result");
+            Check(reusedIssue.GetProperty("number").GetInt32() == 43 && reusedIssue.GetProperty("alreadyExists").GetBoolean(),
+                "Repeated creation from a new turn in the same chat reuses the existing open GitHub issue.");
+            await FinishAsync(reusedIssueTurn, "NO_REPLY");
 
             await peer.CallAsync(directPath, new { body = "Start a worker on issue 42." });
             var source = await ClaimAsync();
             var choices = (await CallToolAsync(source, "worker_roles", new { })).Records("roles").ToArray();
             Check(choices.Any(item => item.Id("roleId") == engineer && item.Id("teamId") == team) &&
-                choices.All(item => item.Id("roleId") != unrelated), "Worker role discovery stays within the parent's team scope.");
-            Check((await CallToolAsync(source, "chat_directory", new { })).Records("agents").Any(item => item.Id() == agents[1]),
-                "The parent can discover standing agents for consultation.");
-            await CallToolAsync(source, "start_subagent", new
+                choices.All(item => item.Id("roleId") != unrelated && item.Id("roleId") != coordinator),
+                "Worker role discovery stays within the parent's team scope and excludes standing-only roles.");
+            var employees = (await CallToolAsync(source, "company_directory", new { })).Records("agents").ToArray();
+            var productOwner = employees.Single(item => item.Id() == agents[0]);
+            Check(employees.Any(item => item.Id() == agents[1]) &&
+                productOwner.Records("roles").Single().Id() == coordinator &&
+                productOwner.Records("teams").Single().Records("departmentPath").Single().Id() == engineering,
+                "Standing-agent discovery includes configured roles, teams, and department paths.");
+            await CallToolAsync(source, "delegate_work", new
             {
-                title = "Implement change", objective = "Use the smallest implementation.",
+                objective = "Use the smallest implementation.",
                 context = "The operator chose the blue theme. Validate against the golden screenshot.",
-                repository = "product", number = 42, roleId = engineer, teamId = team
+                repository = "EXAMPLE/Product", number = 42, roleId = engineer, teamId = team, notifyOnFinish = false
             });
             await FinishAsync(source, "I’m queuing it.");
             var confirmation = await WaitForChatAsync();
@@ -241,6 +334,9 @@ internal static class ChatScenario
                 execution.Text("instructions").Contains("Product team policy") &&
                 !execution.Text("instructions").Contains("Owner working style"),
                 "The issue-linked execution child receives its selected role prompt and brief.");
+            await peer.SeedHandledConversationActionsAsync(source.Id(), 15);
+            await CallToolAsync(confirmation, "issue_update", new { repository = "product", number = 42, title = "Extra update" },
+                HttpStatusCode.TooManyRequests);
             await FinishAsync(confirmation, "Your subagent is queued.");
 
             await peer.CallAsync(directPath, new { body = "Close issue 42." });
@@ -251,17 +347,90 @@ internal static class ChatScenario
             Check(blocked.GetProperty("toolResult").Text("error").Contains("approved"), "Closing an issue waits for tracked work approval.");
             await FinishAsync(blocked, "Approval is still pending.");
             await peer.CallAsync($"/relay/runs/{job:D}/finish", new { leaseToken = execution.Text("leaseToken"), status = "failed" }, token: runnerToken);
-            await peer.CallAsync($"/work/{started.Id("workId"):D}/run", new { runnerId, profileId = "codex-chat" });
+            await peer.CallAsync($"/work/{started.Id("workId"):D}/run", new { runnerId, profileId = "routing-chat" });
             var retry = (await peer.CallAsync("/relay/claim", new { lane = "work" }, token: runnerToken)).GetProperty("run");
             Check(retry.GetProperty("agent").Id() == execution.GetProperty("agent").Id() &&
                 retry.GetProperty("agent").Id("roleId") == engineer && retry.Text("parentBrief") == execution.Text("parentBrief"),
                 "Retry keeps the selected role, worker identity, and brief.");
+            var publishPath = $"/run-tools/{retry.Id():D}/pr_create";
+            var workerToken = retry.Text("leaseToken");
+            await peer.CallAsync(publishPath, new { head = "design-worker", @base = "main", title = "Chat design" },
+                token: workerToken, expected: HttpStatusCode.BadRequest);
+            var publication = await peer.CallAsync(publishPath, new
+            {
+                head = "design-worker", @base = "main", title = "Chat design",
+                reviewer = new { type = "agent", id = agents[1] }
+            }, token: workerToken);
+            Check(publication.Text("status") == "pending", "The worker can publish with review after the requesting conversation reaches its action limit.");
+            var reviewRequested = false;
+            var publicationConfirmed = false;
+            for (var step = 0; step < 2; step++)
+            {
+                var handoffTurn = await WaitForChatAsync();
+                if (handoffTurn.GetProperty("agent").Id() == agents[1])
+                {
+                    reviewRequested = handoffTurn.Records("messages").Last().Text("body")
+                        .Contains("https://github.com/example/product/pull/7");
+                    await CallToolAsync(handoffTurn, "delegate_work", new
+                    {
+                        agentId = agents[0], repository = "product", number = 61, objective = "Unrelated issue."
+                    }, HttpStatusCode.Forbidden);
+                    await CallToolAsync(handoffTurn, "delegate_work", new
+                    {
+                        agentId = agents[2], repository = "product", number = 42, objective = "Send it to someone else."
+                    }, HttpStatusCode.Forbidden);
+                    await CallToolAsync(handoffTurn, "pr_review_submit", new
+                    {
+                        repository = "example/product", number = 7, headCommit = "0123456789abcdef0123456789abcdef01234567",
+                        decision = "request_changes", body = "Publish the existing result."
+                    });
+                }
+                else
+                {
+                    var outcome = handoffTurn.GetProperty("toolResult");
+                    Check(outcome.Text("status") == "succeeded", $"PR publication result: {outcome.GetRawText()}");
+                    publicationConfirmed = outcome.GetProperty("result").Id("reviewerAgentId") == agents[1];
+                }
+                await FinishAsync(handoffTurn, "NO_REPLY");
+            }
+            Check(reviewRequested && publicationConfirmed, "Publishing wakes the selected reviewer and confirms the handoff in the requesting chat.");
             await peer.CallAsync($"/relay/runs/{retry.Id():D}/finish", new { leaseToken = retry.Text("leaseToken"), status = "succeeded" }, token: runnerToken);
+            var revisionArrived = false;
+            var revisionConfirmed = false;
+            for (var step = 0; step < 2; step++)
+            {
+                var turn = await WaitForChatAsync();
+                if (turn.GetProperty("agent").Id() == agents[0])
+                {
+                    revisionArrived = turn.Text("threadTitle") == "Review PR #7 · Chat design" &&
+                        turn.Records("messages").Last().Text("body").Contains("#pullrequestreview-12");
+                    await CallToolAsync(turn, "issue_update", new { repository = "product", number = 42, state = "closed" },
+                        HttpStatusCode.Forbidden);
+                    await CallToolAsync(turn, "start_subagent", new
+                    {
+                        title = "Finish the work", objective = "Publish the existing result.", repository = "product", number = 42,
+                        roleId = engineer, teamId = team
+                    });
+                }
+                else
+                    revisionConfirmed = turn.GetProperty("toolResult").GetProperty("result").GetProperty("ownerNotified").GetBoolean();
+                await FinishAsync(turn, "NO_REPLY");
+            }
+            Check(revisionArrived && revisionConfirmed, "A PR change request automatically wakes the linked owner in the review thread.");
+            var resumedWorker = await WaitForChatAsync();
+            var resumedRun = resumedWorker.GetProperty("toolResult").GetProperty("result");
+            Check(resumedRun.Id("continuedFromRunId") == retry.Id() && resumedRun.Id("workId") == started.Id("workId"),
+                "A same-role follow-up supersedes the pending review and continues the existing work.");
+            await FinishAsync(resumedWorker, "NO_REPLY");
+            var remaining = (await peer.CallAsync("/relay/claim", new { lane = "work" }, token: runnerToken)).GetProperty("run");
+            Check(remaining.GetProperty("agent").Id() == execution.GetProperty("agent").Id() &&
+                remaining.Text("parentBrief") == "Publish the existing result.", "A continuation keeps its worker and receives the new brief.");
+            await peer.CallAsync($"/relay/runs/{remaining.Id():D}/finish", new { leaseToken = remaining.Text("leaseToken"), status = "succeeded" }, token: runnerToken);
             await peer.CallAsync($"/work/{started.Id("workId"):D}/review", new { decision = "approve" });
 
             await peer.CallAsync(directPath, new { body = "Now close the approved issue." });
             var close = await ClaimAsync();
-            await CallToolAsync(close, "issue_update", new { repository = "product", number = 42, state = "closed" });
+            await CallToolAsync(close, "issue_update", new { repository = "example/product", number = 42, state = "closed" });
             await FinishAsync(close, "I’m closing it.");
             var closed = await WaitForChatAsync();
             Check(closed.GetProperty("toolResult").GetProperty("result").Text("state") == "closed",
@@ -284,7 +453,388 @@ internal static class ChatScenario
             Check(response.GetProperty("agent").Id() == agents[0] && response.Records("messages").Last().Text("body") == "Use the existing layout.",
                 "The standing agent's response wakes the parent.");
             await FinishAsync(response, "NO_REPLY");
-            Console.WriteLine("PASS: durable issue operations, chat rehydration, role-specific workers, and standing-agent consultation.");
+            await peer.CallAsync(directPath, new { body = "Check the completed work and find its design PR." });
+            var statusTurn = await ClaimAsync();
+            var liveWork = await CallToolAsync(statusTurn, "work_status", new { repository = "example/product", number = 42 });
+            Check(liveWork.Id("workId") == started.Id("workId") &&
+                liveWork.Id("runId") == remaining.Id() && liveWork.Text("runStatus") == "succeeded",
+                "Work status reads the latest run from execution records.");
+            await CallToolAsync(statusTurn, "pr_list", new { repository = "product", status = "all", head = "design-human" });
+            await FinishAsync(statusTurn, "I’m looking up the PR.");
+            var listed = await WaitForChatAsync();
+            Check(listed.GetProperty("toolResult").GetProperty("result").Records("pullRequests").Single()
+                .Text("url") == "https://github.com/example/product/pull/7", "PR listing finds the head branch without an existing PR number.");
+            await FinishAsync(listed, "Found the PR.");
+
+            var pr = new { repository = "example/product", number = 7 };
+            await peer.CallAsync(directPath, new { body = "Watch the design PR for feedback." });
+            var read = await ClaimAsync();
+            await CallToolAsync(read, "pr_read", pr);
+            await FinishAsync(read, "I’ll read it.");
+            var initial = await WaitForChatAsync();
+            Check(initial.GetProperty("toolResult").GetProperty("result").GetProperty("pullRequest").Text("state") == "open",
+                "Reading a PR delivers its current state.");
+            await CallToolAsync(initial, "pr_watch", pr);
+            await FinishAsync(initial, "I’ll watch for review.");
+            var watching = await WaitForChatAsync();
+            var watch = watching.GetProperty("toolResult").GetProperty("result");
+            Check(watch.GetProperty("active").GetBoolean(), "An open PR starts a durable watch.");
+            await FinishAsync(watching, "I’m watching.");
+            var watchId = watch.Id("watchId");
+            await File.WriteAllTextAsync(Path.Combine(peer.TestProviderPath, "gh.pr-updated"), "");
+            await peer.CheckPullRequestWatchNowAsync(watchId);
+            var changed = await WaitForChatAsync();
+            var notification = changed.GetProperty("toolResult");
+            var update = notification.GetProperty("result");
+            const string prUrl = "https://github.com/example/product/pull/7";
+            Check(notification.Text("action") == "pr_changed" && update.GetProperty("pullRequest").Text("url") == prUrl &&
+                update.GetProperty("pullRequest").Text("reviewDecision") == "CHANGES_REQUESTED" &&
+                update.Records("changedNotes").Single().Text("body").Contains("keyboard navigation") &&
+                !update.Records("changedThreads").Single().GetProperty("resolved").GetBoolean(),
+                "A new unresolved review note and review status wake the original conversation.");
+            var activities = await peer.CallAsync(companyPath + "/activities");
+            Check(activities.EnumerateArray().Any(item => item.Text("kind") == "pull-request-update" && item.Text("reference") == prUrl),
+                "A PR change leaves a linked Activities record.");
+            await FinishAsync(changed, "Changes requested.");
+            await peer.CheckPullRequestWatchNowAsync(watchId);
+            await Task.Delay(2500);
+            Check((await ClaimAsync()).ValueKind == JsonValueKind.Null, "An unchanged PR does not wake the agent.");
+            await peer.CallAsync(directPath, new { body = "Stop watching the design PR." });
+            var stop = await ClaimAsync();
+            var stopped = await CallToolAsync(stop, "pr_unwatch", new { watchId });
+            Check(!stopped.GetProperty("active").GetBoolean(), "An agent can stop its PR watch from the same conversation.");
+            await FinishAsync(stop, "Watch stopped.");
+
+            await peer.CallAsync(directPath, new { body = "Review the design changes and post concrete feedback." });
+            var inspect = await ClaimAsync();
+            await CallToolAsync(inspect, "pr_files", pr);
+            await FinishAsync(inspect, "NO_REPLY");
+            var changes = await WaitForChatAsync();
+            var diffs = changes.GetProperty("toolResult").GetProperty("result");
+            var headCommit = diffs.Text("headCommit");
+            Check(diffs.Records("files").Single().Text("patch").Contains("+Design spec"), "PR inspection includes changed files and patches.");
+            await CallToolAsync(changes, "pr_file_read", new { repository = "product", number = 7, headCommit, fileIndex = 1 });
+            await CallToolAsync(changes, "pr_file_read", new
+            {
+                repository = "product", number = 7, headCommit, fileIndex = 2, cursor = $"{headCommit}:1:5"
+            }, HttpStatusCode.BadRequest);
+            await CallToolAsync(changes, "pr_file_read", new
+            {
+                repository = "product", number = 7, headCommit, fileIndex = 2, offset = 5
+            }, HttpStatusCode.BadRequest);
+            await FinishAsync(changes, "NO_REPLY");
+            var content = await WaitForChatAsync();
+            Check(content.GetProperty("toolResult").GetProperty("result").Text("text") == "Design spec",
+                "A changed file can be read at the reviewed commit.");
+            await CallToolAsync(content, "pr_review_submit", new
+            {
+                repository = "product", number = 7, headCommit = new string('a', 40), decision = "comment", body = "Stale"
+            });
+            await FinishAsync(content, "NO_REPLY");
+            var stale = await WaitForChatAsync();
+            Check(stale.GetProperty("toolResult").Text("error").Contains("changed since you read"), "A stale review is refused.");
+            await CallToolAsync(stale, "pr_review_submit", new
+            {
+                repository = "product", number = 7, headCommit, decision = "approve", body = "Looks good."
+            });
+            await FinishAsync(stale, "NO_REPLY");
+            var selfReview = await WaitForChatAsync();
+            Check(selfReview.GetProperty("toolResult").Text("error").Contains("assigned AI Studio reviewer"), "A self-approval is refused.");
+            var review = new { repository = "product", number = 7, headCommit, decision = "request_changes", body = "Check keyboard order." };
+            await CallToolAsync(selfReview, "pr_review_submit", review);
+            await FinishAsync(selfReview, "NO_REPLY");
+            var submitted = await WaitForChatAsync();
+            var fallback = submitted.GetProperty("toolResult").GetProperty("result");
+            Check(fallback.Text("state") == "COMMENTED" && fallback.Text("requestedDecision") == "request_changes" &&
+                fallback.Text("submittedDecision") == "comment" && fallback.Text("fallbackReason").Contains("authored"),
+                "A same-account change request posts its findings as a comment review and reports the actual GitHub state.");
+            await FinishAsync(submitted, "NO_REPLY");
+            var reviewActivity = (await peer.CallAsync(companyPath + "/activities")).EnumerateArray().Single(item =>
+                item.Text("reference") == $"{prUrl}#pullrequestreview-11");
+            Check(reviewActivity.Text("status") == "succeeded", "The submitted review is linked from Activity.");
+
+            await peer.CallAsync(directPath, new { body = "Open the design PR for human review." });
+            var humanPublication = await ClaimAsync();
+            await CallToolAsync(humanPublication, "pr_create", new
+            {
+                repository = "example/product", head = "design-human", @base = "main", title = "Chat design",
+                reviewer = new { type = "human", id = "reviewer" }
+            });
+            await FinishAsync(humanPublication, "I’m opening the PR.");
+            var humanResult = await WaitForChatAsync();
+            var handoff = humanResult.GetProperty("toolResult").GetProperty("result");
+            Check(handoff.Text("reviewerGitHubLogin") == "reviewer" && handoff.GetProperty("watch").GetProperty("active").GetBoolean()
+                && File.Exists(Path.Combine(peer.TestProviderPath, "gh.human-review")),
+                "Publishing for a GitHub reviewer requests their review and starts a watch in the same operation.");
+            await FinishAsync(humanResult, "NO_REPLY");
+            await peer.CallAsync(directPath, new { body = "Check the worker's PR publication again." });
+            var repeated = await ClaimAsync();
+            await CallToolAsync(repeated, "pr_create", new
+            {
+                repository = "product", head = "design-worker", @base = "main", title = "Chat design",
+                reviewer = new { type = "agent", id = agents[1] }
+            });
+            await FinishAsync(repeated, "I’ll check the original handoff.");
+            var repeatedResult = await WaitForChatAsync();
+            var priorHandoff = repeatedResult.GetProperty("toolResult").GetProperty("result");
+            Check(priorHandoff.GetProperty("alreadyRequested").GetBoolean() && priorHandoff.Text("handoff") == "agent_notified",
+                "A repeated publication reuses the existing PR and reviewer handoff.");
+            await FinishAsync(repeatedResult, "NO_REPLY");
+            Check((await ClaimAsync()).ValueKind == JsonValueKind.Null, "A repeated publication does not wake the reviewer twice.");
+            await peer.CallAsync(group, new { body = "@Reviewer Approve the verified design.", askAgents = new[] { agents[1] } });
+            var independentApproval = await WaitForChatAsync();
+            Check(independentApproval.GetProperty("agent").Id() == agents[1], "The assigned independent reviewer receives the request.");
+            await CallToolAsync(independentApproval, "pr_review_submit", new
+            {
+                repository = "product", number = 7, headCommit, decision = "approve", body = "Verified the design."
+            });
+            await FinishAsync(independentApproval, "NO_REPLY");
+            var approvalResult = await WaitForChatAsync();
+            var approval = approvalResult.GetProperty("toolResult").GetProperty("result");
+            Check(approval.Text("studioDecision") == "approve" && approval.Text("submittedDecision") == "comment" &&
+                approval.Id("reviewerAgentId") == agents[1], "An independent AI Studio approval works under the shared GitHub account.");
+            await CallToolAsync(approvalResult, "pr_read", pr);
+            await FinishAsync(approvalResult, "NO_REPLY");
+            var approvedRead = await WaitForChatAsync();
+            Check(approvedRead.GetProperty("toolResult").GetProperty("result").GetProperty("studioReview").Text("decision") == "approve",
+                "Reading the approved head surfaces the AI Studio decision independently of GitHub's review state.");
+            await FinishAsync(approvedRead, "NO_REPLY");
+            await peer.CallAsync(directPath, new { body = "Try to merge before independent verification." });
+            var earlyMerge = await ClaimAsync();
+            await CallToolAsync(earlyMerge, "pr_merge", new { repository = "product", number = 7, headCommit });
+            await FinishAsync(earlyMerge, "NO_REPLY");
+            var missingVerification = await WaitForChatAsync();
+            Check(missingVerification.GetProperty("toolResult").GetProperty("error").GetString()?.Contains("independent verification pass") == true,
+                "An implementation approval cannot stand in for a Tester pass.");
+            await FinishAsync(missingVerification, "NO_REPLY");
+            await peer.CallAsync(directPath, new { body = "Delegate independent verification and report the result." });
+            var verificationRequest = await ClaimAsync();
+            await CallToolAsync(verificationRequest, "delegate_work", new
+            {
+                repository = "product", number = 43, roleId = tester, teamId = team,
+                objective = "Verify the exact commit and report the result."
+            });
+            await FinishAsync(verificationRequest, "NO_REPLY");
+            var verificationQueued = await WaitForChatAsync();
+            await FinishAsync(verificationQueued, "NO_REPLY");
+            var verificationRun = (await peer.CallAsync("/relay/claim", new { lane = "work" }, token: runnerToken)).GetProperty("run");
+            await peer.CallAsync($"/run-tools/{verificationRun.Id():D}/pr_report_verification",
+                new { number = 7, headCommit, outcome = "pass", evidence = "Keyboard submission and formatting passed." },
+                token: verificationRun.Text("leaseToken"));
+            await peer.CallAsync($"/relay/runs/{verificationRun.Id():D}/finish",
+                new { leaseToken = verificationRun.Text("leaseToken"), status = "succeeded", result = "Independent verification passed." },
+                token: runnerToken);
+            var verificationFinished = await WaitForChatAsync();
+            Check(verificationFinished.GetProperty("toolResult").GetProperty("result").Text("summary") == "Independent verification passed.",
+                "Temporary workers report their results back to the delegating conversation automatically.");
+            await FinishAsync(verificationFinished, "NO_REPLY");
+            await peer.CallAsync(directPath, new { body = "Merge the approved design commit." });
+            var mergeTurn = await ClaimAsync();
+            await CallToolAsync(mergeTurn, "pr_merge", new { repository = "product", number = 7, headCommit });
+            await FinishAsync(mergeTurn, "NO_REPLY");
+            var mergeResult = await WaitForChatAsync();
+            Check(mergeResult.GetProperty("toolResult").GetProperty("result").Text("mergeCommit") ==
+                "0123456789abcdef0123456789abcdef01234568", "An authorized merge uses the exact independently approved commit.");
+            await FinishAsync(mergeResult, "NO_REPLY");
+            var verifiedWork = await peer.CallAsync($"/work/{verificationRun.GetProperty("work").Id():D}");
+            Check(verifiedWork.GetProperty("work").Text("status") == "done", "A confirmed merge completes the passed verification work.");
+            var revisionMarker = Path.Combine(peer.TestProviderPath, "gh.pr-new-head");
+            await File.WriteAllTextAsync(revisionMarker, "");
+            await peer.CallAsync(directPath, new { body = "Request review of the latest revision." });
+            var revisionRequest = await ClaimAsync();
+            await CallToolAsync(revisionRequest, "pr_create", new
+            {
+                repository = "product", head = "design-worker", @base = "main", title = "Chat design",
+                reviewer = new { type = "agent", id = agents[1] }
+            });
+            await FinishAsync(revisionRequest, "NO_REPLY");
+            var revisionWokeReviewer = false;
+            var revisionPublished = false;
+            for (var attempt = 0; attempt < 2; attempt++)
+            {
+                var turn = await WaitForChatAsync();
+                if (turn.TryGetProperty("toolResult", out var toolResult) && toolResult.ValueKind == JsonValueKind.Object)
+                {
+                    var revision = toolResult.GetProperty("result");
+                    revisionPublished = revision.Id("reviewThread") == priorHandoff.Id("reviewThread") &&
+                        revision.Text("headCommit") == "abcdef0123456789abcdef0123456789abcdef01";
+                }
+                else
+                    revisionWokeReviewer = turn.GetProperty("agent").Id() == agents[1];
+                await FinishAsync(turn, "NO_REPLY");
+            }
+            Check(revisionPublished && revisionWokeReviewer, "A new head wakes the reviewer in the existing PR review thread.");
+            await peer.CallAsync(directPath, new { body = "Does the previous approval apply to the new commit?" });
+            var checkRevision = await ClaimAsync();
+            await CallToolAsync(checkRevision, "pr_read", pr);
+            await FinishAsync(checkRevision, "NO_REPLY");
+            var currentReview = await WaitForChatAsync();
+            Check(currentReview.GetProperty("toolResult").GetProperty("result").GetProperty("studioReview").ValueKind == JsonValueKind.Null,
+                "Approval of a previous head does not carry over to a revised pull request.");
+            await CallToolAsync(currentReview, "pr_merge", new
+            {
+                repository = "product", number = 7, headCommit = "abcdef0123456789abcdef0123456789abcdef01"
+            });
+            await FinishAsync(currentReview, "NO_REPLY");
+            var mergeWithoutApproval = await WaitForChatAsync();
+            Check(mergeWithoutApproval.GetProperty("toolResult").Text("error").Contains("needs an approval"),
+                "A revised commit requires approval before merging.");
+            await FinishAsync(mergeWithoutApproval, "NO_REPLY");
+            File.Delete(revisionMarker);
+            await peer.CallAsync(directPath, new { body = "Inspect the current repository source before planning." });
+            var sourceRequest = await ClaimAsync();
+            await CallToolAsync(sourceRequest, "repository_source", new
+            {
+                repository = "product", path = "design.md", find = "design"
+            });
+            await FinishAsync(sourceRequest, "NO_REPLY");
+            var sourceTurn = await WaitForChatAsync();
+            var sourceResult = sourceTurn.GetProperty("toolResult").GetProperty("result");
+            Check(sourceResult.Text("commit") == "0123456789abcdef0123456789abcdef01234567" &&
+                sourceResult.GetProperty("matches")[0].Text("text") == "Design spec",
+                "A conversation agent can inspect source at the current default branch commit without an open PR.");
+            await FinishAsync(sourceTurn, "NO_REPLY");
+            await peer.CallAsync(directPath, new { body = "Hand issue 61 to the standing Reviewer." });
+            var delegateRequest = await ClaimAsync();
+            await CallToolAsync(delegateRequest, "delegate_work", new
+            {
+                agentId = agents[1], repository = "product", number = 61, objective = "Own the design.",
+                context = "Keep the account names visible at narrow widths."
+            });
+            await FinishAsync(delegateRequest, "I’m handing it off.");
+            var receivedDelegation = false;
+            var confirmedDelegation = false;
+            Guid handoffThread = default;
+            for (var step = 0; step < 2; step++)
+            {
+                var delegatedTurn = await WaitForChatAsync();
+                if (delegatedTurn.GetProperty("agent").Id() == agents[1])
+                {
+                    var receivedBrief = delegatedTurn.Records("messages").Last().Text("body");
+                    receivedDelegation = receivedBrief.Contains("Own the design.") &&
+                        receivedBrief.Contains("Keep the account names visible at narrow widths.");
+                    await CallToolAsync(delegatedTurn, "start_subagent", new
+                    {
+                        repository = "product", number = 42, title = "Wrong issue", objective = "An unrelated issue."
+                    }, HttpStatusCode.Forbidden);
+                    var delegatedWorker = await CallToolAsync(delegatedTurn, "start_subagent", new
+                    {
+                        repository = "example/product", number = 61, title = "Design task", objective = "Draft the design."
+                    });
+                    Check(delegatedWorker.Text("status") == "pending", "The standing employee can dispatch a worker on the delegated issue.");
+                }
+                else
+                {
+                    var delegateOutcome = delegatedTurn.GetProperty("toolResult");
+                    confirmedDelegation = delegateOutcome.GetProperty("result").Text("status") == "delegated" &&
+                        (await peer.CallAsync(companyPath)).Records("work").Any(item =>
+                            item.Id() == delegateOutcome.GetProperty("result").Id("workId") && item.Id("agentId") == agents[1]);
+                    handoffThread = delegateOutcome.GetProperty("result").Id("threadId");
+                }
+                await FinishAsync(delegatedTurn, "NO_REPLY");
+            }
+            Check(receivedDelegation && confirmedDelegation, "The operator-authorized delegation wakes the standing employee.");
+            var delegatedJob = await WaitForChatAsync();
+            Check(delegatedJob.GetProperty("agent").Id() == agents[1] &&
+                delegatedJob.GetProperty("toolResult").Text("status") == "succeeded",
+                "Dispatch confirmation returns to the employee.");
+            await CallToolAsync(delegatedJob, "pr_create", new
+            {
+                repository = "product", head = "design-delegated", @base = "main", title = "Delegated design",
+                body = "Refs https://github.com/example/product/issues/61",
+                reviewer = new { type = "agent", id = agents[0] }
+            });
+            await FinishAsync(delegatedJob, "NO_REPLY");
+            for (var step = 0; step < 2; step++)
+            {
+                var turn = await WaitForChatAsync();
+                if (turn.GetProperty("agent").Id() == agents[0])
+                {
+                    Check(turn.Records("messages").Last().Text("body").Contains("/pull/8"), "Design PR opens its own review thread.");
+                    var back = await CallToolAsync(turn, "delegate_work", new
+                    {
+                        agentId = agents[1], repository = "product", number = 61, objective = "Correct the document."
+                    });
+                    Check(back.Text("status") == "pending", "Review of a PR opened directly from a delegated issue inherits its scope.");
+                }
+                else
+                    Check(turn.GetProperty("toolResult").Text("status") == "succeeded", "Delegated design publication succeeds.");
+                await FinishAsync(turn, "NO_REPLY");
+            }
+            Guid revisionThread = default;
+            for (var step = 0; step < 2; step++)
+            {
+                var turn = await WaitForChatAsync();
+                if (turn.GetProperty("agent").Id() == agents[1])
+                    Check(turn.Text("threadTitle") == "Review revisions · product #61", "Revisions return to the delegated issue owner.");
+                else
+                {
+                    var revisionOutcome = turn.GetProperty("toolResult").GetProperty("result");
+                    Check(revisionOutcome.Text("status") == "delegated", "The review handoff completes.");
+                    revisionThread = revisionOutcome.Id("threadId");
+                }
+                await FinishAsync(turn, "NO_REPLY");
+            }
+            await peer.CallAsync(directPath, new { body = "Send the next review notes in the existing handoff." });
+            var followUp = await ClaimAsync();
+            var handoffStatus = await CallToolAsync(followUp, "work_status", new { repository = "product", number = 61 });
+            Check(handoffStatus.Id("handoffThreadId") == revisionThread && handoffStatus.Id("ownerId") == agents[1],
+                "Work status finds the current owner's existing handoff when the caller is a participant.");
+            await CallToolAsync(followUp, "chat_send", new
+            {
+                threadId = handoffThread, askAgents = new[] { handoffStatus.Id("ownerId") },
+                body = "Please continue with the next set of design revisions."
+            });
+            await FinishAsync(followUp, "NO_REPLY");
+            var continuation = await WaitForChatAsync();
+            Check(continuation.GetProperty("agent").Id() == agents[1] &&
+                continuation.Records("messages").Last().Text("body").Contains("next set of design revisions"),
+                "The owner receives the follow-up in the original work handoff.");
+            await CallToolAsync(continuation, "start_subagent", new
+            {
+                repository = "product", number = 42, title = "Wrong issue", objective = "An unrelated issue."
+            }, HttpStatusCode.Forbidden);
+            await CallToolAsync(continuation, "start_subagent", new
+            {
+                repository = "product", number = 61, title = "Revise the design", objective = "Continue the design."
+            });
+            await FinishAsync(continuation, "NO_REPLY");
+            var continued = await WaitForChatAsync();
+            Check(continued.GetProperty("toolResult").GetProperty("result").GetProperty("alreadyActive").GetBoolean(),
+                "A later message in the handoff can continue the same issue and reuses its active run.");
+            await FinishAsync(continued, "NO_REPLY");
+            var blockedRun = (await peer.CallAsync("/relay/claim", new { lane = "work" }, token: runnerToken)).GetProperty("run");
+            await peer.CallAsync($"/run-tools/{blockedRun.Id():D}/report_blocker",
+                new { reason = "The required preview renderer is missing." }, token: blockedRun.Text("leaseToken"));
+            await peer.CallAsync($"/relay/runs/{blockedRun.Id():D}/finish",
+                new { leaseToken = blockedRun.Text("leaseToken"), status = "succeeded" }, token: runnerToken);
+            await peer.CallAsync(directPath, new { body = "Continue issue 61 with the revised design." });
+            var resume = await ClaimAsync();
+            var beforeResume = await CallToolAsync(resume, "work_status", new { repository = "product", number = 61 });
+            Check(beforeResume.Text("workStatus") == "blocked" && beforeResume.Text("error").Contains("preview renderer"),
+                "A reported blocker survives a successful CLI exit.");
+            var resumeArgs = new { repository = "product", number = 61, objective = "Render and verify the revised design." };
+            var continuationJob = await CallToolAsync(resume, "continue_work", resumeArgs);
+            Check(continuationJob.Id() == (await CallToolAsync(resume, "continue_work", resumeArgs)).Id(),
+                "Repeating the same continuation call returns the same operation.");
+            await FinishAsync(resume, "NO_REPLY");
+            var continuationResult = await WaitForChatAsync();
+            var resumedWork = continuationResult.GetProperty("toolResult").GetProperty("result");
+            Check(resumedWork.Id("ownerId") == agents[1] && resumedWork.Text("status") == "queued",
+                "The continuation uses the existing owner without a second handoff.");
+            await FinishAsync(continuationResult, "NO_REPLY");
+            var reopened = (await peer.CallAsync("/relay/claim", new { lane = "work" }, token: runnerToken)).GetProperty("run");
+            Check(reopened.Id() == resumedWork.Id("runId") && reopened.GetProperty("agent").Id() == blockedRun.GetProperty("agent").Id(),
+                "The same worker resumes the existing issue.");
+            await peer.CallAsync($"/relay/runs/{reopened.Id():D}/finish",
+                new { leaseToken = reopened.Text("leaseToken"), status = "succeeded", result = "Revised design verified." }, token: runnerToken);
+            var finished = await WaitForChatAsync();
+            var completion = finished.GetProperty("toolResult");
+            Check(finished.GetProperty("agent").Id() == agents[0] && completion.Text("action") == "work_finished" &&
+                completion.GetProperty("result").Text("runStatus") == "succeeded",
+                "The requesting agent wakes with the confirmed run outcome.");
+            await FinishAsync(finished, "NO_REPLY");
+            Console.WriteLine("PASS: issue operations, role-specific workers, PR publication with reviewer handoff, and PR review watches.");
         }
 
         async Task<JsonElement> WaitForChatAsync()
@@ -301,7 +851,26 @@ internal static class ChatScenario
         Task<JsonElement> CallToolAsync(JsonElement turn, string tool, object payload, HttpStatusCode expected = HttpStatusCode.OK) =>
             peer.CallAsync($"/run-tools/conversation/{turn.Id():D}/{tool}", payload, token: turn.Text("leaseToken"), expected: expected);
 
-        async Task<JsonElement> ClaimAsync() => (await peer.CallAsync("/relay/claim", new { }, token: runnerToken))
+        await peer.CallAsync(companyPath + $"/agents/{agents[1]:D}/conversation", new { runnerId, profileId = "routing-chat" });
+        await peer.CallAsync(group, new { body = "@Reviewer Use high effort." }, token: guestToken);
+        var selectionTurn = await ClaimAsync();
+        var selectionTools = $"/run-tools/conversation/{selectionTurn.Id():D}";
+        var selectionLease = selectionTurn.Text("leaseToken");
+        var selectionOptions = await peer.CallAsync(selectionTools + "/model_options", new { }, token: selectionLease);
+        Check(selectionOptions.Records("choices").Single().Text("model") == "fixture-model",
+            "A waking agent can discover its configured model choices.");
+        await peer.CallAsync(selectionTools + "/model_select", new { model = "other" }, token: selectionLease,
+            expected: HttpStatusCode.BadRequest);
+        await peer.CallAsync(selectionTools + "/model_select", new { model = "fixture-model", effort = "high" }, token: selectionLease);
+        await FinishAsync(selectionTurn, "NO_REPLY");
+        await peer.CallAsync(group, new { body = "@Reviewer Continue." }, token: guestToken);
+        var nextSelectionTurn = await ClaimAsync();
+        Check(nextSelectionTurn.GetProperty("agent").GetProperty("modelPreferences")
+            .GetProperty($"{runnerId:D}/routing-chat").Text("effort") == "high",
+            "The selected effort is present on the next wake for the same machine and profile.");
+        await FinishAsync(nextSelectionTurn, "NO_REPLY");
+
+        async Task<JsonElement> ClaimAsync() => (await peer.CallAsync("/relay/claim", new { lane = "chat" }, token: runnerToken))
             .GetProperty("conversation");
 
         Task<JsonElement> FinishAsync(JsonElement turn, string result) =>

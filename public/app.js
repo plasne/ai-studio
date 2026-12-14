@@ -3,7 +3,7 @@ const content = $('#content');
 const issueResetStatus = $('#issue-reset-status');
 const dialog = $('#dialog');
 const dialogBody = $('#dialog-body');
-const views = { work: 'Work', activity: 'Activity', approvals: 'Approvals', organization: 'Organization', agents: 'Agents', inbox: 'Chats', chat: 'Chats', runners: 'Runners' };
+const views = { work: 'Work', activity: 'Activity', approvals: 'Approvals', organization: 'Organization', agents: 'Agents', inbox: 'Chats', chat: 'Chats', runners: 'Runners', usage: 'Usage' };
 const contextScopes = ['scopeAgentId', 'scopeDepartmentId', 'scopeTeamId', 'scopeRoleId'];
 const contextKinds = { memory: 'Memory', wiki: 'Wiki', policy: 'Policy', reference: 'Reference', prompt: 'Prompt' };
 const defaultIssueFilters = { repository: '', status: 'open', labels: [] };
@@ -141,6 +141,7 @@ function saveCompany(id) {
 async function refresh() {
   if (state.view === 'approvals') return refreshReviewer();
   if (state.view === 'chat') return refreshGuestChats();
+  if (!state.authRequired && state.view === 'usage' && !usagePending && usageAccounts === null && !usageError) void refreshUsage();
   if (refreshing) {
     refreshAgain = true;
     return;
@@ -222,6 +223,7 @@ function render() {
   if (state.view === 'approvals') markup = renderReviewer();
   else if (state.view === 'chat') markup = renderGuestChats();
   else if (state.authRequired) markup = renderAuth();
+  else if (state.view === 'usage') markup = renderUsagePage();
   else if (state.online === null) markup = '<p class="loading">Loading workspace…</p>';
   else if (state.error && !state.snapshot) {
     markup = header('Server unavailable', state.error, button('Retry', 'refresh', '', 'primary'));
@@ -242,11 +244,14 @@ function render() {
     const issueFilter = state.view === 'work' && focused?.matches('#issue-filters select') ? focused.name : null;
     if (state.authRequired && content.contains(focused) && focused?.matches('input')) return;
     const search = content.querySelector('#context-search [name=q]');
+    const chatSearchFocused = focused?.id === 'chat-search';
     const searchValue = search?.value;
     const searchFocused = search && focused === search;
     const chatFocused = focused?.id === 'chat-draft';
     const timeline = content.querySelector('.chat-timeline');
-    const distanceFromBottom = timeline ? timeline.scrollHeight - timeline.scrollTop - timeline.clientHeight : 0;
+    const distanceFromBottom = timeline?.dataset.thread === state.chats.selected
+      ? timeline.scrollHeight - timeline.scrollTop - timeline.clientHeight
+      : state.chats.history.get(state.chats.selected)?.distance ?? 0;
     content.innerHTML = markup;
     if (issueResetStatus.textContent && !content.querySelector('#issue-filters')) issueResetStatus.textContent = '';
     if (chatFocused) {
@@ -254,6 +259,12 @@ function render() {
       draft?.focus({ preventScroll: true });
       draft?.setSelectionRange(focused.selectionStart, focused.selectionEnd);
     }
+    if (chatSearchFocused) {
+      const replacement = $('#chat-search');
+      replacement?.focus({ preventScroll: true });
+      replacement?.setSelectionRange(focused.selectionStart, focused.selectionEnd);
+    }
+    sizeChatDraft();
     const updatedTimeline = content.querySelector('.chat-timeline');
     if (updatedTimeline) updatedTimeline.scrollTop = Math.max(0, updatedTimeline.scrollHeight - updatedTimeline.clientHeight - distanceFromBottom);
     if (searchValue !== undefined && state.view === 'organization' && search.dataset.company === state.companyId &&
@@ -290,7 +301,7 @@ function renderWork({ work, issueRepositories = [] }) {
   const connected = issueRepositories;
   const heading = header('Work', '');
   if (!connected.length) return heading + panel('Repository issues',
-    empty('No GitHub issue sources', 'Use a checkout with a GitHub origin or set the GitHub repository explicitly in Organization.',
+    empty('No GitHub issue sources', 'Link a checkout with a GitHub remote in Organization.',
       '<button class="button" type="button" data-view="organization">Open Organization</button>'));
 
   const listing = state.trackerIssues;
@@ -612,9 +623,10 @@ function orgRoleForm(departmentId) {
   openForm('Add role', [
     field('name', 'Name', 'text', { required: true, maxLength: 160 }),
     field('departmentId', 'Scope', 'select', { options, value: departmentId || '' }),
+    field('workerEligible', 'Temporary staffing', 'select', { options: [['yes', 'Available to execution workers'], ['no', 'Standing agents only']] }),
     field('description', 'Description', 'textarea', { maxLength: 12000 }),
-  ], 'Add role', ({ departmentId: scope, ...values }) =>
-    mutate(companyUrl('/organization/roles'), 'POST', { ...values, departmentId: scope || null }, 'Role added'));
+  ], 'Add role', ({ departmentId: scope, workerEligible, ...values }) =>
+    mutate(companyUrl('/organization/roles'), 'POST', { ...values, departmentId: scope || null, workerEligible: workerEligible === 'yes' }, 'Role added'));
 }
 
 function openOrgUnit(id) {
@@ -640,12 +652,27 @@ function openOrgUnit(id) {
     ${actions}`);
 }
 
+function editRoleStaffing(id) {
+  if (!canSaveCompanyConfiguration()) return;
+  const role = orgRoles().find((entry) => entry.id === id);
+  if (!role) throw new Error('This role is no longer available.');
+  openForm('Temporary staffing', [
+    field('workerEligible', role.name, 'select', { value: role.workerEligible === false ? 'no' : 'yes',
+      options: [['yes', 'Available to execution workers'], ['no', 'Standing agents only']] }),
+  ], 'Save', ({ workerEligible }) => mutate(companyUrl(`/organization/roles/${encodeURIComponent(id)}`),
+    'PATCH', { workerEligible: workerEligible === 'yes' }, 'Staffing updated'));
+}
+
 function openOrgRole(id) {
   const role = orgRoles().find((entry) => entry.id === id);
   if (!role) throw new Error('This role is no longer available.');
   const agents = state.snapshot.agents.filter((agent) => agentRoleIds(agent).includes(id) && !agent.executionWorker);
   openDialog(role.name, `
     <p class="org-path">${escape(orgScope(role.departmentId))}</p>
+    <div class="actions detail-meta">
+      <span class="muted">${role.workerEligible === false ? 'Standing agents only' : 'Available to execution workers'}</span>
+      ${canSaveCompanyConfiguration() ? button('Edit staffing', 'edit-role-staffing', id) : ''}
+    </div>
     <div class="detail-section"><h3>Description</h3><p class="text-block">${escape(role.description || 'No description recorded.')}</p></div>
     <div class="detail-section"><h3>Assigned agents</h3>${agents.length ? `<ul class="list">${agents.map((agent) =>
       row(agent.name, escape(agentTeamNames(agent) || 'No team'), '', 'open-agent', agent.id)).join('')}</ul>` : '<p class="muted">No agents assigned yet.</p>'}</div>`);
@@ -674,7 +701,43 @@ function messageRows(messages) {
 }
 
 function chatState() {
-  return { list: null, selected: '', thread: null, draft: '', mention: null, asked: new Set(), older: [], cursor: null, error: '', pending: false, sending: false };
+  return { list: null, selected: '', thread: null, draft: '', mention: null, asked: new Set(), older: [], cursor: null,
+    query: '', error: '', pending: false, sending: null, retry: null, mobileHistory: false, sendError: '', history: new Map() };
+}
+
+function chatDraftKey(chat, id) {
+  return chat.draftScope ? `ai-studio:draft:${chat.draftScope}:${id}` : null;
+}
+
+function readChatDraft(chat, id) {
+  try {
+    const key = chatDraftKey(chat, id);
+    return key ? JSON.parse(localStorage.getItem(key) || '{}') : {};
+  } catch { return {}; }
+}
+
+function writeChatDraft(chat, id, draft) {
+  try {
+    const key = chatDraftKey(chat, id);
+    if (!key) return;
+    if (draft) localStorage.setItem(key, JSON.stringify(draft));
+    else localStorage.removeItem(key);
+  } catch {
+    if (state.chats === chat) chat.storageError = 'Drafts are available only in this tab.';
+  }
+}
+
+function saveChatDraft(chat, id = chat.selected) {
+  if (!id) return;
+  writeChatDraft(chat, id, chat.draft || chat.asked.size || chat.retry
+    ? { text: chat.draft, asks: [...chat.asked], retry: chat.retry } : null);
+}
+
+function sizeChatDraft() {
+  const draft = $('#chat-draft');
+  if (!draft) return;
+  draft.style.height = 'auto';
+  draft.style.height = `${draft.scrollHeight + 2}px`;
 }
 
 async function chatRequest(path = '', body) {
@@ -721,10 +784,12 @@ async function refreshChats() {
   if (chat.pending) return;
   chat.pending = true;
   const selected = chat.selected;
+  const company = state.view === 'chat' ? state.chatGuest.company : state.companyId;
   try {
     const [list, thread] = await Promise.all([chatRequest(), selected ? chatRequest(`/${selected}`) : null]);
     if (state.chats !== chat) return;
     chat.list = list;
+    chat.draftScope = `${company}:${list.id}`;
     if (chat.selected === selected && thread) {
       if (!chat.thread) chat.cursor = thread.older;
       else {
@@ -743,11 +808,26 @@ async function refreshChats() {
   }
 }
 
-function selectChat(id) {
+async function selectChat(id) {
   const chat = state.chats;
-  Object.assign(chat, { selected: id, thread: null, older: [], cursor: null, draft: '', mention: null, asked: new Set(), error: '' });
+  if (chat.selected === id && chat.thread) {
+    chat.mobileHistory = false;
+    render();
+    $('#chat-title')?.focus({ preventScroll: true });
+    return;
+  }
+  const timeline = $('.chat-timeline');
+  if (chat.selected && timeline) chat.history.set(chat.selected, { older: chat.older, cursor: chat.cursor, thread: chat.thread,
+    distance: timeline.scrollHeight - timeline.scrollTop - timeline.clientHeight });
+  saveChatDraft(chat);
+  const saved = readChatDraft(chat, id);
+  const history = chat.history.get(id);
+  Object.assign(chat, { selected: id, thread: history?.thread ?? null, older: history?.older ?? [], cursor: history?.cursor ?? null,
+    draft: saved.text ?? '', mention: null,
+    asked: new Set(saved.asks ?? []), retry: saved.retry ?? null, error: '', sendError: '', mobileHistory: !id });
   render();
-  return refreshChats();
+  await refreshChats();
+  if (id && state.chats === chat && chat.selected === id) $('#chat-title')?.focus({ preventScroll: true });
 }
 
 function renderGuestChats() {
@@ -767,27 +847,38 @@ function renderInbox() {
   const directAgent = thread?.members.length === 2 && agents.length === 1 ? agents[0] : null;
   const actions = list ? `<div class="actions">${list.canAddPeople ? button('Add person', 'chat-add-person') : ''}
     ${state.view === 'chat' ? button('Sign out', 'chat-sign-out') : ''}
-    ${button('New chat', 'chat-new', '', 'primary')}</div>` : '';
-  const banner = chat.error ? `<p class="form-error" role="status">${escape(chat.error)}</p>` : '';
-  const threads = list?.threads.length ? `<ul class="chat-list">${list.threads.map(item => `<li>
-    <button class="chat-list-item" type="button" data-action="chat-select" data-value="${escape(item.id)}" aria-pressed="${chat.selected === item.id}">
-      <strong>${escape(item.title)}</strong><span>${escape(item.preview || 'New chat')}</span>
-    </button></li>`).join('')}</ul>` : empty('No chats yet', list ? 'Start a chat with people and agents.' : '');
+    </div>` : '';
+  const banner = chat.error ? `<div class="chat-notice" role="status">${escape(chat.error)} ${button('Retry', 'chat-refresh')}</div>` : '';
+  const filtered = (list?.threads ?? []).filter(item => [item.title, item.preview, ...(item.participants ?? [])]
+    .some(value => String(value ?? '').toLocaleLowerCase().includes(chat.query.toLocaleLowerCase().trim())));
+  const threads = filtered.length ? `<ul class="chat-list">${filtered.map(item => `<li>
+    <button class="chat-list-item" type="button" data-action="chat-select" data-value="${escape(item.id)}"${chat.selected === item.id ? ' aria-current="true"' : ''}>
+      <span class="chat-row-top"><strong>${escape(item.title)}</strong><time datetime="${escape(item.updatedAt)}">${escape(time(item.updatedAt))}</time></span>
+      <span class="chat-participants">${escape((item.participants ?? []).join(', '))}</span>
+      <span class="chat-preview">${readChatDraft(chat, item.id).text ? '<strong>Draft</strong> · ' : ''}${escape(item.preview || 'No messages yet')}</span>
+    </button></li>`).join('')}</ul>` : !list ? '<p class="loading">Loading chats…</p>'
+    : chat.query ? empty('No matching chats', '', button('Clear search', 'chat-clear-search'))
+      : empty('No chats yet', 'Start a conversation when you’re ready.');
   const details = !thread ? empty(chat.selected ? 'Loading chat…' : 'Select a chat', '') : `
-    <div class="chat-heading"><h2>${escape(thread.chat.title)}</h2><p>${thread.members.map(member => escape(member.name)).join(', ')}</p></div>
-    <div class="chat-timeline" role="log" aria-label="Chat messages">
+    <div class="chat-heading"><div>${button('Chats', 'chat-history', '', 'chat-back')}<h2 id="chat-title" tabindex="-1">${escape(thread.chat.title)}</h2>
+      <p>${thread.members.map(member => escape(member.name)).join(', ')}</p></div>
+      <details class="chat-more"><summary>More</summary>${button('Hide for me', 'chat-hide', chat.selected)}</details></div>
+    <div class="chat-timeline" data-thread="${escape(chat.selected)}" role="log" aria-label="Chat messages">
     ${chat.cursor ? button('Earlier messages', 'chat-earlier') : ''}
+    ${thread.posts.length ? '' : '<p class="chat-empty-message">No messages yet.</p>'}
     ${[...new Map([...chat.older, ...thread.posts].map(post => [post.id, post])).values()].map(post => `
       <article class="chat-post${post.kind === 'human' && post.author === list.id ? ' chat-post--mine' : ''}">
         <div class="chat-post-meta"><strong>${escape(post.authorName)}</strong> ${post.kind === 'agent' ? '<span class="badge">Agent</span>' : ''}
         <time datetime="${escape(post.createdAt)}">${escape(time(post.createdAt))}</time></div>
-        <p>${escape(post.body)}</p>
+        ${post.bodyHtml ? `<div class="markdown-content chat-markdown">${safeMarkdown(post.bodyHtml).innerHTML}</div>` : `<p>${escape(post.body)}</p>`}
       </article>`).join('')}
-    ${thread.replies.filter(reply => reply.status !== 'succeeded').map(reply =>
-      `<p class="subtext" role="status">${escape(reply.name)} · ${escape(labels[reply.status] ?? reply.status)}${reply.error ? ` · ${escape(reply.error)}` : ''}</p>`).join('')}
+    ${chat.sending?.selected === chat.selected ? '<p class="chat-activity">Sending message…</p>' : ''}
     </div>
+    ${thread.replies.some(reply => reply.status !== 'succeeded') ? `<div class="chat-activity" role="status">${thread.replies.filter(reply => reply.status !== 'succeeded').map(reply =>
+      `${escape(reply.name)} · ${escape(({ queued: 'Queued', running: 'Working', failed: 'Reply failed', canceled: 'Reply interrupted' })[reply.status] ?? reply.status)}`).join(' · ')}</div>` : ''}
     <form id="chat-composer" class="chat-composer">
-      <textarea id="chat-draft" name="body" rows="2" maxlength="20000" aria-label="Message" placeholder="Write a message or @mention someone" required>${escape(chat.draft)}</textarea>
+      ${chat.sendError ? `<p class="form-error" role="alert">${escape(chat.sendError)} Your draft is ready to retry.</p>` : ''}
+      <textarea id="chat-draft" name="body" rows="1" maxlength="20000" aria-label="Message" placeholder="Write a message or @mention someone" required>${escape(chat.draft)}</textarea>
       <div id="chat-mentions">${chatMentionChoices(chat)}</div>
       <div class="actions chat-send-actions">
         ${directAgent && !directAgent.canReply ? `<span class="subtext">${escape(directAgent.name)} needs a conversation profile to reply.</span>`
@@ -796,9 +887,13 @@ function renderInbox() {
             `<label><input type="checkbox" name="askAgents" value="${escape(member.id)}"${chat.asked.has(member.id) ? ' checked' : ''}${member.canReply ? '' : ' disabled'}>
             ${escape(member.name)}${member.canReply ? '' : ' (no profile)'}</label>`).join('')}</fieldset>` : ''}
         <button class="button button--primary" type="submit"${chat.sending ? ' disabled' : ''}>Send</button>
-      </div>
+      </div><p class="chat-shortcuts">Enter to send · Shift+Enter for a new line</p>
     </form>`;
-  return header('Chats', '', actions) + banner + `<section class="panel chat-layout"><aside aria-label="Chats">${threads}</aside><div class="chat-detail">${details}</div></section>`;
+  return header('Chats', '', actions) + banner + (chat.storageError ? `<p role="status">${escape(chat.storageError)}</p>` : '')
+    + `<section class="panel chat-layout${chat.selected && !chat.mobileHistory ? ' chat-layout--selected' : ''}">
+    <aside aria-label="Chat history" class="chat-history"><div class="chat-history-tools">${button('New chat', 'chat-new', '', 'primary')}
+    <input id="chat-search" type="search" aria-label="Search chats" placeholder="Search chats" value="${escape(chat.query)}"></div>
+    ${threads}</aside><div class="chat-detail">${details}</div></section>`;
 }
 
 function chatMentionChoices(chat) {
@@ -810,22 +905,71 @@ function chatMentionChoices(chat) {
 }
 
 function chatNewForm() {
-  const list = state.chats.list;
+  const chat = state.chats;
+  const list = chat.list;
   if (!list) return;
+  const saved = readChatDraft(chat, 'new');
   const picker = (kind, title, participants) => `<fieldset class="assignment-picker"><legend>${title}</legend>
     <div class="assignment-options">${participants.map(person => `<label class="assignment-option">
-      <input type="checkbox" name="${kind}" value="${escape(person.id)}"><span>${escape(person.name)}</span></label>`).join('') ||
+      <input type="checkbox" name="${kind}" value="${escape(person.id)}"${saved[kind]?.includes(person.id) ? ' checked' : ''}><span>${escape(person.name)}</span></label>`).join('') ||
       '<p class="subtext">No other participants available.</p>'}</div></fieldset>`;
   openForm('New chat', [
-    field('title', 'Chat name', 'text', { required: true, maxLength: 160 }),
-    picker('people', 'People', list.people.filter(person => person.id !== list.id)),
-    picker('agents', 'Agents', list.agents),
-  ], 'Create chat', async ({ title }) => {
-    const values = new FormData(dialogBody.querySelector('form'));
-    const { id } = await chatRequest('', { title, people: values.getAll('people'), agents: values.getAll('agents') });
+    field('title', 'Chat name (optional)', 'text', { maxLength: 160, value: saved.title }),
+    picker('people', 'Visible to people', list.people.filter(person => person.id !== list.id)),
+    picker('agents', 'Visible to agents', list.agents),
+    field('body', 'First message', 'textarea', { required: true, maxLength: 20000, value: saved.body }),
+  ], 'Send first message', async ({ title, body }) => {
+    const form = dialogBody.querySelector('form');
+    const values = new FormData(form);
+    const people = values.getAll('people');
+    const agents = values.getAll('agents');
+    if (!people.length && !agents.length) throw new Error('Choose at least one recipient.');
+    const name = title.trim() || [...list.people, ...list.agents]
+      .filter(person => people.includes(person.id) || agents.includes(person.id)).map(person => person.name).join(', ').slice(0, 160);
+    const payload = { title: name, body: body.trim(), people, agents };
+    const previous = readChatDraft(chat, 'new');
+    const signature = JSON.stringify(payload);
+    const operationId = previous.signature === signature && previous.operationId ? previous.operationId : crypto.randomUUID();
+    writeChatDraft(chat, 'new', { title, body, people, agents, signature, operationId });
+    const { id } = await chatRequest('', { ...payload, operationId });
+    writeChatDraft(chat, 'new', null);
     dialog.close();
+    chat.query = '';
     await selectChat(id);
   });
+  const form = dialogBody.querySelector('form');
+  const persist = () => {
+    const values = new FormData(form);
+    const draft = { title: values.get('title'), body: values.get('body'), people: values.getAll('people'), agents: values.getAll('agents') };
+    const previous = readChatDraft(chat, 'new');
+    writeChatDraft(chat, 'new', { ...draft, signature: previous.signature, operationId: previous.operationId });
+  };
+  form.addEventListener('input', persist);
+  form.addEventListener('change', persist);
+  form.querySelector('input[type=checkbox]')?.focus();
+}
+
+function hideChat(id) {
+  const chat = state.chats;
+  const thread = chat.thread;
+  if (!thread || id !== chat.selected || chat.sending?.selected === id) return;
+  const title = thread.chat.title;
+  const people = thread.members.map(member => member.name).join(', ');
+  confirmAction(`Hide ${title} for me?`,
+    `${people} will keep their history. This clears your draft. The chat returns when another participant posts.`,
+    'Hide for me', async () => {
+      await chatRequest(`/${id}/hide`, { lastSeen: thread.posts.at(-1)?.id ?? null, operationId: crypto.randomUUID() });
+      const threads = chat.list?.threads ?? [];
+      const index = threads.findIndex(item => item.id === id);
+      const next = threads[index + 1]?.id ?? (index > 0 ? threads[index - 1]?.id : '') ?? '';
+      writeChatDraft(chat, id, null);
+      if (state.chats === chat && chat.selected === id) {
+        chat.draft = '';
+        chat.asked.clear();
+        chat.retry = null;
+        await selectChat(next);
+      }
+    });
 }
 
 function chatPersonForm() {
@@ -893,9 +1037,7 @@ function openOrgRepository(alias) {
         ? `<ul>${workRepository.sparsePaths.map(path => `<li><code>${escape(path)}</code></li>`).join('')}</ul>` : ''}
       ${localBrowser() && canEditOrganization() ? button('Edit checkout scope', 'edit-checkout-scope', alias) : ''}
     </div><div class="detail-section"><h3>GitHub Issues</h3>
-      <p>${escape(workRepository.trackerRepository ?? 'No GitHub repository connected')}</p>
-      ${localBrowser() && canEditOrganization() ? button(workRepository.trackerRepository ? 'Edit issue repository' : 'Connect GitHub repository',
-        'edit-issue-repository', alias) : ''}
+      <p>${escape(issueRepository?.trackerRepository ?? 'No GitHub remote detected')}</p>
     </div>` : ''}
     <div class="detail-section"><h3>Runners</h3>
       ${runners.length ? `<ul class="list">${runners.map(runner => row(runner.name, '', badge(runnerOnline(runner) ? 'online' : 'offline'),
@@ -917,19 +1059,6 @@ function checkoutScopeForm(alias) {
   ], 'Save checkout scope', values => mutate(companyUrl('/work-repositories'), 'PATCH', {
     alias, sparsePaths: values.directories.split('\n').map(line => line.trim()).filter(Boolean),
   }, 'Checkout scope saved'));
-}
-
-function issueRepositoryForm(alias) {
-  const repository = state.snapshot.repositories?.find(entry => entry.alias === alias);
-  if (!repository || !canSaveCompanyConfiguration()) return;
-  openForm('Connect GitHub repository', [
-    field('trackerRepository', 'GitHub repository', 'text', {
-      value: repository.trackerRepository ?? '', maxLength: 300, placeholder: 'owner/repository',
-      hint: 'Paste a GitHub repository URL or enter owner/repository. Clear the field to disconnect it.',
-    }),
-  ], 'Save repository', values => mutate(companyUrl('/work-repositories'), 'PATCH', {
-    alias, trackerRepository: values.trackerRepository,
-  }, 'Issue repository saved'));
 }
 
 function workRepositoryForm(alias) {
@@ -1270,6 +1399,27 @@ function previewMarkdown() {
 const markdownTags = new Set('P H1 H2 H3 H4 H5 H6 STRONG EM DEL BLOCKQUOTE UL OL LI PRE CODE HR BR A TABLE THEAD TBODY TR TH TD'.split(' '));
 const markdownRequests = new WeakMap();
 
+function safeMarkdown(html) {
+  const template = document.createElement('template');
+  template.innerHTML = html;
+  for (const node of template.content.querySelectorAll('*')) {
+    if (!markdownTags.has(node.tagName)) {
+      node.replaceWith(document.createTextNode(node.getAttribute('alt') ?? node.textContent));
+      continue;
+    }
+    const href = node.tagName === 'A' ? node.getAttribute('href') : null;
+    const start = node.tagName === 'OL' ? node.getAttribute('start') : null;
+    for (const attr of [...node.attributes]) node.removeAttribute(attr.name);
+    if (href && /^https?:\/\//i.test(href)) {
+      node.setAttribute('href', href);
+      node.setAttribute('target', '_blank');
+      node.setAttribute('rel', 'noopener noreferrer');
+    }
+    if (start && /^-?\d+$/.test(start)) node.setAttribute('start', start);
+  }
+  return template;
+}
+
 async function renderMarkdown(value, target) {
   const request = {};
   markdownRequests.set(target, request);
@@ -1278,55 +1428,225 @@ async function renderMarkdown(value, target) {
   try {
     const { html } = await api('/markdown', 'POST', { markdown: value });
     if (!current()) return;
-    const template = document.createElement('template');
-    template.innerHTML = html;
-    for (const node of template.content.querySelectorAll('*')) {
-      if (!markdownTags.has(node.tagName)) {
-        node.replaceWith(document.createTextNode(node.getAttribute('alt') ?? node.textContent));
-        continue;
-      }
-      const href = node.tagName === 'A' ? node.getAttribute('href') : null;
-      const start = node.tagName === 'OL' ? node.getAttribute('start') : null;
-      for (const attr of [...node.attributes]) node.removeAttribute(attr.name);
-      if (href && /^https?:\/\//i.test(href)) {
-        node.setAttribute('href', href);
-        node.setAttribute('target', '_blank');
-        node.setAttribute('rel', 'noopener noreferrer');
-      }
-      if (start && /^-?\d+$/.test(start)) node.setAttribute('start', start);
-    }
-    target.replaceChildren(template.content);
+    target.replaceChildren(safeMarkdown(html).content);
   } catch {
     if (current()) target.textContent = value;
   }
 }
 
 const accountLabels = { codex: 'Codex', claude: 'Claude Code', copilot: 'GitHub Copilot' };
+const sandboxLabels = { 'workspace-write': 'Workspace sandbox', 'danger-full-access': 'Full access' };
 const canManageLocalAccounts = () => ['127.0.0.1', 'localhost', '[::1]'].includes(location.hostname);
 let localAccountProfiles = [];
 
+let selectedRunnerId = null;
+let routingProfiles = [];
+let runnerSettingsState = '';
+
 async function openLocalAccounts() {
-  state.agentDetail = null;
-  state.detail = null;
-  openDialog('Local accounts', '<p class="muted">Checking sign-ins…</p>');
+  if (dialog.open) dialog.close();
+  const runnerId = selectedRunnerId;
+  runnerSettingsState = 'Loading accounts and profiles…';
+  render();
   try {
-    const result = await api('/local-accounts');
-    localAccountProfiles = result.profiles;
-    if (!dialog.open || !$('#dialog-title')?.textContent.includes('Local accounts')) return;
-    const accountRows = localAccountProfiles.map(profile => row(profile.account,
-      escape(accountLabels[profile.harness]),
-      `<div class="actions">${badge(profile.status)}
-        ${button('Rename', 'rename-account', profile.id)}
-        ${['managed', 'unavailable'].includes(profile.status) ? '' : button(
-          profile.status === 'signed-in' ? 'Sign in again' : 'Sign in', 'sign-in-account', profile.id)}</div>`)).join('');
-    openDialog('Local accounts', `${accountRows
-      ? `<ul class="list account-list">${accountRows}</ul>`
-      : '<p class="subtext">No accounts on this computer yet.</p>'}
-      <div class="actions form-actions">${button('Add account', 'add-local-account', '', 'primary')}</div>`);
+    const [accounts, routing] = await Promise.all([api('/local-accounts'), api('/local-accounts/routing-profiles')]);
+    if (runnerId !== selectedRunnerId) return;
+    localAccountProfiles = accounts.profiles;
+    routingProfiles = routing.profiles;
+    runnerSettingsState = '';
   } catch (error) {
-    if (dialog.open && $('#dialog-title')?.textContent.includes('Local accounts'))
-      openDialog('Local accounts', `<p class="form-error">${escape(error.message)}</p>`);
+    if (runnerId !== selectedRunnerId) return;
+    runnerSettingsState = error.message;
   }
+  render();
+}
+
+const routingSecurity = {
+  'account-default': 'Account defaults',
+  restricted: 'Restricted',
+  workspace: 'Workspace sandbox',
+  'full-access': 'Full access',
+};
+const routingEfforts = ['', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+
+function editRoutingProfile(id) {
+  const existing = routingProfiles.find(profile => profile.id === id);
+  let entries = existing?.entries.map(entry => ({ ...entry })) ?? [{ accountId: '', model: '', reservePercent: 0 }];
+  const effortOptions = fallback => routingEfforts.map(effort => [effort, effort || fallback]);
+  openDialog(existing ? 'Edit profile' : 'New profile', `<form id="routing-form">
+    ${field('name', 'Profile name', 'text', { value: existing?.name, required: true, maxLength: 100 })}
+    ${field('security', 'Execution permissions', 'select', { options: Object.entries(routingSecurity), value: existing?.security ?? 'workspace' })}
+    ${field('defaultEffort', 'Default reasoning effort', 'select', { options: effortOptions('Provider default'), value: existing?.defaultEffort ?? '' })}
+    <div class="detail-section"><h3>Account and model order</h3>
+      <p class="subtext">The runner tries these choices from top to bottom. Reserve is the minimum capacity to keep free on the account.</p>
+      <div id="routing-entries"></div>
+      <button type="button" data-entry="add">Add account and model</button>
+    </div>
+    <p class="form-error" role="alert"></p>
+    <div class="actions form-actions"><button type="submit" class="button button--primary">Save profile</button></div>
+  </form>`);
+  const form = $('#routing-form');
+  const list = $('#routing-entries');
+  const available = localAccountProfiles.filter(p => ['codex', 'claude', 'copilot'].includes(p.harness));
+  const catalogs = new Map();
+  const suggestModels = async row => {
+    const account = row.querySelector('[name=accountId]').value;
+    row.querySelector('datalist').replaceChildren();
+    if (!account) return;
+    if (!catalogs.has(account)) catalogs.set(account, api(`/local-accounts/profiles/${encodeURIComponent(account)}/models`)
+      .then(result => result.models).catch(() => []));
+    const models = await catalogs.get(account);
+    if (row.querySelector('[name=accountId]').value !== account) return;
+    row.querySelector('datalist').innerHTML = models.map(model =>
+      `<option value="${escape(model.id)}">${escape(model.name)}</option>`).join('');
+  };
+  const draw = () => {
+    list.innerHTML = entries.map((entry, index) => `<fieldset class="routing-entry">
+      <legend>Choice ${index + 1}</legend>
+      ${field('accountId', 'Account', 'select', { value: entry.accountId, required: true,
+        options: [['', 'Choose an account'], ...available.map(p => [p.id, `${p.account} · ${accountLabels[p.harness]}`])] })}
+      <label class="field"><span>Model</span>
+        <input name="model" type="text" list="routing-models-${index}" maxlength="120" value="${escape(entry.model)}" required>
+        <datalist id="routing-models-${index}"></datalist>
+      </label>
+      ${field('effort', 'Reasoning effort', 'select', { value: entry.effort ?? '', options: effortOptions('Profile default') })}
+      ${field('reservePercent', 'Account reserve (%)', 'number', { value: entry.reservePercent, min: 0, max: 100, required: true })}
+      <div class="actions">
+        <button type="button" data-entry="up" data-index="${index}" ${index === 0 ? 'disabled' : ''}>Move up</button>
+        <button type="button" data-entry="down" data-index="${index}" ${index + 1 === entries.length ? 'disabled' : ''}>Move down</button>
+        <button type="button" data-entry="remove" data-index="${index}" ${entries.length === 1 ? 'disabled' : ''}>Remove</button>
+      </div>
+    </fieldset>`).join('');
+    for (const row of list.children) void suggestModels(row);
+  };
+  const read = () => [...list.querySelectorAll('fieldset')].map(row => ({
+    accountId: row.querySelector('[name=accountId]').value,
+    model: row.querySelector('[name=model]').value.trim(),
+    effort: row.querySelector('[name=effort]').value || null,
+    reservePercent: Number(row.querySelector('[name=reservePercent]').value),
+  }));
+  draw();
+  form.addEventListener('change', event => {
+    const input = event.target;
+    if (!['accountId', 'reservePercent'].includes(input.name)) return;
+    const row = input.closest('fieldset');
+    const account = row.querySelector('[name=accountId]').value;
+    if (input.name === 'accountId') void suggestModels(row);
+    if (!account) return;
+    const matching = [...list.querySelectorAll('fieldset')].filter(other =>
+      other !== row && other.querySelector('[name=accountId]').value === account);
+    const reserve = row.querySelector('[name=reservePercent]');
+    if (input.name === 'accountId' && matching[0]) reserve.value = matching[0].querySelector('[name=reservePercent]').value;
+    if (input.name === 'reservePercent')
+      for (const other of matching) other.querySelector('[name=reservePercent]').value = reserve.value;
+  });
+  form.addEventListener('click', event => {
+    const button = event.target.closest('button[data-entry]');
+    if (!button) return;
+    entries = read();
+    const index = Number(button.dataset.index);
+    switch (button.dataset.entry) {
+      case 'add': entries.push({ accountId: '', model: '', reservePercent: 0 }); break;
+      case 'remove': entries.splice(index, 1); break;
+      case 'up': [entries[index - 1], entries[index]] = [entries[index], entries[index - 1]]; break;
+      case 'down': [entries[index], entries[index + 1]] = [entries[index + 1], entries[index]]; break;
+    }
+    draw();
+    (list.children[Math.min(entries.length - 1, Math.max(0, index || 0))]?.querySelector('select'))?.focus();
+  });
+  const profileId = existing?.id ?? `profile-${crypto.randomUUID()}`;
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    const submit = form.querySelector('[type=submit]');
+    submit.disabled = true;
+    const data = new FormData(form);
+    try {
+      await api(`/local-accounts/routing-profiles/${encodeURIComponent(profileId)}`, 'PUT', {
+        name: data.get('name'), security: data.get('security'), defaultEffort: data.get('defaultEffort') || null, entries: read(),
+      });
+      await openLocalAccounts();
+      await refresh();
+    } catch (error) {
+      form.querySelector('.form-error').textContent = error.message;
+    } finally {
+      submit.disabled = false;
+    }
+  });
+}
+
+const accountUsagePages = {
+  codex: 'https://chatgpt.com/codex/settings/usage',
+  claude: 'https://claude.ai/settings/usage',
+  copilot: 'https://github.com/settings/copilot',
+};
+const usageNumbers = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
+
+let usageAccounts = null;
+let usagePending = false;
+let usageError = '';
+
+async function refreshUsage() {
+  if (usagePending || !canManageLocalAccounts()) return;
+  usagePending = true;
+  usageError = '';
+  render();
+  try {
+    ({ accounts: usageAccounts } = await api('/local-accounts/usage'));
+  } catch (error) {
+    usageError = error.message;
+  } finally {
+    usagePending = false;
+    render();
+  }
+}
+
+function renderUsagePage() {
+  const local = canManageLocalAccounts();
+  const accounts = usageAccounts?.length
+    ? `<ul class="list runner-usage-list">${usageAccounts.map(renderAccountUsage).join('')}</ul>`
+    : usageAccounts ? '<p class="subtext detail-section">No accounts on this computer yet.</p>' : '';
+  const otherRunners = (state.snapshot?.runners ?? []).filter(runner => !local || !runner.builtIn || runner.ownerNode !== state.sync?.nodeId)
+    .filter(runner => runner.profiles?.some(profile => profile.harness !== 'routing' && profile.harness !== 'demo'));
+  return header('Usage', '', local ? button(usagePending ? 'Refreshing…' : 'Refresh usage', 'refresh-usage') : '')
+    + (local ? panel('This computer', `${usagePending && !usageAccounts ? '<p class="loading" role="status">Checking account usage…</p>' : ''}
+      ${usageError ? `<p class="form-error" role="alert">${escape(usageError)}</p>` : ''}${accounts}`) : '')
+    + otherRunners.map(runner => panel(runner.name, `<ul class="list runner-usage-list">${runner.profiles
+      .filter(profile => profile.harness !== 'routing' && profile.harness !== 'demo')
+      .map(profile => {
+        const usage = profile.usage;
+        const windows = (usage?.windows ?? []).filter(window => !window.resetsAt || window.resetsAt * 1000 > Date.now());
+        return renderAccountUsage({ ...profile, windows, checkedAt: windows.length ? usage.checkedAt : null, source: 'provider_report' });
+      }).join('')}</ul>`)).join('')
+    + (!local && !otherRunners.length ? '<p class="muted">Open Usage on the runner’s computer to check its account limits.</p>' : '');
+}
+
+function renderAccountUsage(account) {
+  const number = (value) => usageNumbers.format(value);
+  const status = { allowed: 'Within limit', allowed_warning: 'Near limit', rejected: 'Limit reached' };
+  const windows = account.windows.map(window => {
+    const percent = window.usedPercent;
+    const reset = Number.isFinite(window.resetsAt) && window.resetsAt > 0 ? time(window.resetsAt * 1000) : '';
+    return `<div class="usage-window">
+      <div><strong>${escape(window.label)}</strong><span>${percent == null ? escape(status[window.status] || 'Usage percentage unavailable')
+        : `${escape(number(percent))}% used`}</span></div>
+      ${percent == null ? '' : `<progress aria-label="${escape(window.label)}" max="100" value="${Math.min(100, percent)}"></progress>`}
+      ${reset ? `<small class="muted">Resets ${escape(reset)}</small>` : ''}
+    </div>`;
+  }).join('');
+  const provider = accountUsagePages[account.harness];
+  const observed = account.checkedAt ? escape(time(account.checkedAt)) : '';
+  return `<li class="runner-usage-account">
+    <div class="usage-account-heading">
+      <div><strong>${escape(account.account)}</strong><span class="muted">${escape(accountLabels[account.harness] ?? account.harness)}</span></div>
+      ${provider ? `<a href="${escape(provider)}" target="_blank" rel="noopener noreferrer">Provider usage</a>` : ''}
+    </div>
+    ${windows ? `<div class="usage-windows">${windows}</div>` : '<p class="muted">Provider limits unavailable here.</p>'}
+    ${observed ? `<p class="muted">${account.source === 'recent_run' ? 'From a run started' : 'Checked'} ${observed}</p>` : ''}
+    ${account.lifetimeTokens == null ? '' : `<p>${escape(number(account.lifetimeTokens))} lifetime account tokens</p>`}
+    <p>${escape(number(account.runsLast30Days))} AI Studio runs in the last 30 days</p>
+    ${account.reportedTokens == null ? '' : `<p class="muted">${escape(number(account.reportedTokens))} tokens reported across
+      ${escape(number(account.measuredRuns))} of ${escape(number(account.inspectedRuns))} recent runs</p>`}
+  </li>`;
 }
 
 function addLocalAccount() {
@@ -1385,10 +1705,10 @@ function renderAccountSignIn(session) {
   let markup;
   if (session.status === 'succeeded') {
     markup = `<p>Sign-in completed for <strong>${escape(session.account)}</strong>.</p>
-      <div class="actions form-actions">${button('Back to accounts', 'local-accounts', '', 'primary')}</div>`;
+      <div class="actions form-actions">${button('Back to profiles', 'local-accounts', '', 'primary')}</div>`;
   } else if (session.status === 'failed' || session.status === 'canceled') {
     markup = `<p>${escape(session.error || 'Sign-in canceled.')}</p>
-      <div class="actions form-actions">${button('Back to accounts', 'local-accounts')}</div>`;
+      <div class="actions form-actions">${button('Back to profiles', 'local-accounts')}</div>`;
   } else {
     const link = session.url ?? (session.deviceCode ? 'https://github.com/login/device' : null);
     markup = `<p>Finish authorizing the account with ${escape(accountLabels[session.harness])}.</p>
@@ -1424,8 +1744,10 @@ async function pollAccountSignIn(id) {
 const awaitingFirstConnection = 'Awaiting first connection';
 
 function renderRunners({ runners }) {
+  const selected = runners.find(runner => runner.id === selectedRunnerId);
+  if (selected) return renderRunner(selected);
   const list = runners.length ? `<ul class="list">${runners.map((runner) => row(runner.name,
-    runner.lastSeen ? `${(runner.profiles ?? []).length} profiles <span aria-hidden="true">·</span> Last seen ${escape(time(runner.lastSeen))}` : awaitingFirstConnection,
+    runner.lastSeen ? `Last seen ${escape(time(runner.lastSeen))}` : awaitingFirstConnection,
     runner.lastSeen ? badge(runnerOnline(runner) ? 'online' : 'offline') : '', 'open-runner', runner.id)).join('')}</ul>`
     : empty('No runners connected', 'The built-in runner connects automatically. Register another computer to use its harnesses and accounts.', button('Register runner', 'new-runner', '', 'primary'), '⊞');
   const sync = state.sync;
@@ -1437,8 +1759,7 @@ function renderRunners({ runners }) {
       ${sync.masterId ? button('Move master here', 'promote-peer') : ''}` : ''}
   </div>`) : '';
   const action = sync?.role !== 'follower' ? button('+ Register remote runner', 'new-runner', '', 'primary') : '';
-  const accountAction = canManageLocalAccounts() ? button('Manage local accounts', 'local-accounts', '', 'primary') : '';
-  return header('Runners', 'See which machines, harnesses, and account profiles can take work.', `<div class="actions">${accountAction}${action}</div>`) + syncPanel + panel('Registered machines', list);
+  return header('Runners', 'Choose a runner to see its accounts and profiles.', action) + syncPanel + panel('Registered machines', list);
 }
 
 function option(value, text, selected, disabled = false) {
@@ -1662,13 +1983,36 @@ function safeResult(value) {
   return typeof value === 'string' ? value : JSON.stringify(value, null, 2);
 }
 
+function recentRunUpdates(logs) {
+  const updates = [];
+  for (const line of logs.split('\n')) {
+    if (!line.startsWith('{')) continue;
+    try {
+      const event = JSON.parse(line);
+      const notes = event.type === 'item.completed' && event.item?.type === 'agent_message' && event.item.phase === 'commentary'
+        ? [event.item.text]
+        : event.type === 'assistant' && Array.isArray(event.message?.content)
+          ? event.message.content.filter((block) => block.type === 'text').map((block) => block.text)
+          : [];
+      for (const note of notes) {
+        if (typeof note === 'string' && note.trim() && updates.at(-1) !== note.trim()) updates.push(note.trim());
+      }
+    } catch {
+      // A log chunk can start or end in the middle of a JSON event.
+    }
+  }
+  return updates.slice(-3);
+}
+
 function renderRun(run, index) {
   const runner = state.snapshot?.runners.find((entry) => entry.id === run.runnerId);
+  const profile = runner?.profiles?.find((entry) => entry.id === run.profileId);
   const checkpoint = run.checkpoint;
   const result = safeResult(run.result);
   const logs = safeResult(run.logs);
+  const updates = run.status === 'running' ? recentRunUpdates(logs) : [];
   return `<details class="run-details" data-run="${escape(run.id)}"${index === 0 ? ' open' : ''}>
-    <summary><span>${escape(runner?.name ?? 'Runner')} <span class="muted">${escape(run.profileId ?? '')}</span></span>${badge(run.status)}</summary>
+    <summary><span>${escape(runner?.name ?? 'Runner')} <span class="muted">${escape(profile?.account || run.profileId || '')}</span></span>${badge(run.status)}</summary>
     <div class="run-body">
       <p class="subtext">${escape(time(run.createdAt))}</p>
       ${run.workerAgentId ? `<div class="actions run-worker">${badge('worker')}
@@ -1676,8 +2020,9 @@ function renderRun(run, index) {
       </div>` : ''}
       ${run.error ? `<p class="error">${escape(safeResult(run.error))}</p>` : ''}
       ${result ? `<h4>Result</h4><pre>${escape(result)}</pre>` : ''}
-      ${checkpoint ? `<details class="nested"><summary>Checkpoint</summary><pre>${escape(safeResult(checkpoint))}</pre></details>` : ''}
-      ${logs ? `<details class="nested" open><summary>Logs</summary><pre>${escape(logs)}</pre></details>` : ''}
+      ${updates.length ? `<h4>Recent updates</h4><ul class="run-updates">${updates.map((note) => `<li>${escape(note)}</li>`).join('')}</ul>` : ''}
+      ${checkpoint ? `<details class="nested" data-section="checkpoint"><summary>Checkpoint</summary><pre>${escape(safeResult(checkpoint))}</pre></details>` : ''}
+      ${logs ? `<details class="nested" data-section="logs"><summary>Raw logs</summary><pre>${escape(logs)}</pre></details>` : ''}
       ${!result && !checkpoint && !logs && !run.error ? '<p class="muted">No output yet.</p>' : ''}
     </div>
   </details>`;
@@ -1723,7 +2068,8 @@ function renderWorkDetail({ work, runs, schedules = [], reviews = [] }) {
   const lastAction = focus?.dataset.action;
   const lastValue = focus?.dataset.value;
   const previous = new Map([...container.querySelectorAll('[data-run]')].map((detail) => [
-    detail.dataset.run, { open: detail.open, sections: [...detail.querySelectorAll('.nested')].map((section) => section.open) },
+    detail.dataset.run, { open: detail.open, sections: new Map([...detail.querySelectorAll('[data-section]')].map((section) =>
+      [section.dataset.section, section.open])) },
   ]));
   const scroll = dialog.scrollTop;
   container.innerHTML = markup;
@@ -1732,8 +2078,8 @@ function renderWorkDetail({ work, runs, schedules = [], reviews = [] }) {
     const saved = previous.get(detail.dataset.run);
     if (saved) {
       detail.open = saved.open;
-      detail.querySelectorAll('.nested').forEach((section, index) => {
-        if (saved.sections[index] !== undefined) section.open = saved.sections[index];
+      detail.querySelectorAll('[data-section]').forEach((section) => {
+        if (saved.sections.has(section.dataset.section)) section.open = saved.sections.get(section.dataset.section);
       });
     }
   }
@@ -1755,9 +2101,10 @@ function queueForm(id, schedule = false) {
   const work = findWork(id);
   const profiles = state.snapshot.runners.flatMap((runner) => {
     if (work.repository && !runner.repositories?.includes(work.repository)) return [];
-    return (runner.profiles ?? []).map((profile) => ({
+    return (runner.profiles ?? []).filter(isRunnerProfile).map((profile) => ({
       runnerId: runner.id, profileId: profile.id,
-      label: [runner.name, profile.harness, profile.account || profile.id, runnerOnline(runner) ? null : 'Offline'].filter(Boolean).join(' · '),
+      label: [runner.name, profile.harness === 'routing' ? null : accountLabels[profile.harness] ?? profile.harness, profile.account || profile.id, sandboxLabels[profile.sandboxMode],
+        runnerOnline(runner) ? null : 'Offline'].filter(Boolean).join(' · '),
     }));
   });
   if (!profiles.length) {
@@ -1767,7 +2114,7 @@ function queueForm(id, schedule = false) {
       <div class="actions form-actions">${button('View runners', 'goto-runners', '', 'primary')}</div>`);
     return;
   }
-  const fields = [field('profile', 'Machine, harness, and account', 'select', { options: profiles.map((profile, index) => [String(index), profile.label]), value: '0' })];
+  const fields = [field('profile', 'Runner and profile', 'select', { options: profiles.map((profile, index) => [String(index), profile.label]), value: '0' })];
   if (schedule) fields.push(field('intervalMinutes', 'Run every (minutes)', 'number', { required: true, value: '60', min: 1, max: 43200 }));
   openForm(schedule ? 'Schedule work' : 'Queue run', fields, schedule ? 'Save schedule' : 'Queue run', ({ profile, intervalMinutes }) => {
     const { runnerId, profileId } = profiles[Number(profile)];
@@ -1791,15 +2138,19 @@ function confirmAction(title, description, label, callback) {
 function openAgent(id) {
   const agent = state.snapshot.agents.find((entry) => entry.id === id);
   if (!agent) throw new Error('This agent is no longer available.');
-  const reports = state.snapshot.agents.filter((entry) => entry.parentId === id);
+  const children = state.snapshot.agents.filter((entry) => entry.parentId === id);
+  const reports = children.filter((entry) => !entry.executionWorker);
+  const workers = children.filter((entry) => entry.executionWorker);
   state.detail = null;
   openDialog(agent.name, `
-    <div class="actions"><p>${escape(agentRole(agent))}${agent.parentId ? ` <span class="muted">· Reports to ${escape(agentName(agent.parentId))}</span>` : ''}</p>
+    <div class="actions"><p>${escape(agentRole(agent))}${agent.parentId ? ` <span class="muted">· ${agent.executionWorker ? 'Launched by' : 'Reports to'} ${escape(agentName(agent.parentId))}</span>` : ''}</p>
       ${agent.executionWorker ? badge('worker') : ''}</div>
     ${agentTeamNames(agent) ? `<p class="org-path">${escape(agentTeamNames(agent))}</p>` : ''}
     ${!agent.executionWorker && canEditOrganization() ? `<div class="actions detail-meta">${button('Edit organization assignment', 'edit-agent-assignment', id)}</div>` : ''}
     <div class="detail-section"><h3>Responsibilities</h3><p class="text-block">${escape(agent.responsibilities || 'No responsibilities recorded.')}</p></div>
-    ${reports.length ? `<div class="detail-section"><h3>Direct reports</h3><ul class="list">${reports.map((report) => row(report.name, escape(report.role), report.executionWorker ? badge('worker') : '', 'open-agent', report.id)).join('')}</ul></div>` : ''}
+    ${reports.length ? `<div class="detail-section"><h3>Direct reports</h3><ul class="list">${reports.map((report) => row(report.name, escape(report.role), '', 'open-agent', report.id)).join('')}</ul></div>` : ''}
+    ${workers.length ? `<div class="detail-section"><h3>Execution workers</h3><ul class="list">${workers.map((worker) =>
+      row(worker.name, escape(worker.role), badge('worker'), 'open-agent', worker.id)).join('')}</ul></div>` : ''}
     <div class="detail-section"><div class="conversation-heading"><h3>Recent messages</h3>
       ${button('Send message', 'new-message', id)}
     </div>${agent.executionWorker ? '' : '<div id="conversation-route"></div>'}<div id="agent-conversation"></div></div>
@@ -1834,11 +2185,12 @@ async function refreshConversationRoute(id) {
     const { route, turns } = await api(companyUrl(`/agents/${encodeURIComponent(id)}/conversation`));
     const runner = state.snapshot.runners.find((entry) => entry.id === route?.runnerId);
     const profile = runner?.profiles.find((entry) => entry.id === route.profileId);
-    const selection = state.sync?.role === 'follower' ? '' : button(route ? 'Change profile' : 'Choose profile', 'conversation-profile', id);
+    const activeProfile = profile && isRunnerProfile(profile) && profile.supportsConversation;
+    const selection = state.sync?.role === 'follower' ? '' : button(activeProfile ? 'Change profile' : 'Choose profile', 'conversation-profile', id);
     const latest = turns[0];
     markup = `<div class="conversation-route"><div>
       <p><strong>Conversation profile</strong></p>
-      <p class="muted">${route ? escape([runner?.name || 'Runner unavailable', profile?.account || route.profileId].join(' · ')) : 'Choose a Claude or demo profile to reply to messages.'}</p>
+      <p class="muted">${activeProfile ? escape([runner.name, profile.account || route.profileId].join(' · ')) : 'Choose a runner profile to reply to messages.'}</p>
       ${latest ? `<div class="actions conversation-status">${badge(latest.status)} <span class="muted">${escape(time(latest.createdAt))}</span></div>` : ''}
       ${latest?.error ? `<p class="form-error">${escape(latest.error)}</p>` : ''}
     </div>${selection}</div>`;
@@ -1861,18 +2213,18 @@ async function refreshConversationRoute(id) {
 function conversationProfileForm(id) {
   const existing = state.conversation?.route;
   const profiles = state.snapshot.runners.flatMap((runner) =>
-    (runner.profiles ?? []).filter((profile) => ['codex', 'claude', 'demo'].includes(profile.harness)).map((profile) => ({
+    (runner.profiles ?? []).filter(profile => isRunnerProfile(profile) && profile.supportsConversation).map((profile) => ({
       runnerId: runner.id, profileId: profile.id,
-      label: [runner.name, profile.harness, profile.account || profile.id, runnerOnline(runner) ? null : 'Offline'].filter(Boolean).join(' · '),
+      label: [runner.name, profile.harness === 'routing' ? null : accountLabels[profile.harness] ?? profile.harness, profile.account || profile.id, runnerOnline(runner) ? null : 'Offline'].filter(Boolean).join(' · '),
     })));
   if (!profiles.length) {
-    openDialog('Conversation profile', `<p>Connect a runner with a Codex, Claude Code, or Local demo profile.</p>
+    openDialog('Conversation profile', `<p>Create a profile with a Codex or Claude Code account on a runner, then choose it here.</p>
       <div class="actions form-actions">${button('View runners', 'goto-runners', '', 'primary')}</div>`);
     return;
   }
   const selected = profiles.findIndex((profile) => profile.runnerId === existing?.runnerId && profile.profileId === existing?.profileId);
   openForm('Conversation profile', [
-    field('profile', 'Machine, harness, and account', 'select', {
+    field('profile', 'Runner and profile', 'select', {
       options: profiles.map((profile, index) => [String(index), profile.label]), value: String(Math.max(0, selected)),
     }),
   ], 'Save profile', async ({ profile }) => {
@@ -1893,21 +2245,54 @@ function openMessage(id) {
     <div class="detail-section"><p class="text-block">${escape(message.body)}</p></div>`);
 }
 
+function isRunnerProfile(profile) {
+  return ['routing', 'demo'].includes(profile.harness);
+}
+
+function canEditRunner(runner) {
+  return runner.builtIn && runner.ownerNode === state.sync?.nodeId && canManageLocalAccounts();
+}
+
 function openRunner(id) {
-  const runner = state.snapshot.runners.find((entry) => entry.id === id);
+  const runner = state.snapshot.runners.find(entry => entry.id === id);
   if (!runner) throw new Error('This runner is no longer available.');
-  state.detail = null;
-  openDialog(runner.name, `
-    <div class="actions">${runner.lastSeen
-      ? `${badge(runnerOnline(runner) ? 'online' : 'offline')} <span class="muted">Last seen ${escape(time(runner.lastSeen))}</span>`
-      : `<span class="muted">${awaitingFirstConnection}</span>`}</div>
-    <div class="detail-section"><h3>Harness and account profiles</h3>
-      ${runner.profiles?.length ? `<ul class="list">${runner.profiles.map((profile) => row(profile.id, [profile.harness, profile.account].filter(Boolean).map(escape).join(' · '))).join('')}</ul>` : '<p class="muted">No profiles advertised yet.</p>'}
-    </div>
-    <div class="detail-section"><h3>Repository aliases</h3><p class="text-block">${escape(runner.repositories?.join(', ') || 'No repository aliases advertised yet.')}</p></div>
-    ${runner.builtIn ? (runner.ownerNode === state.sync?.nodeId && canManageLocalAccounts()
-      ? `<div class="actions form-actions">${button('Manage local accounts', 'local-accounts', '', 'primary')}</div>`
-      : '<p class="subtext">Manage accounts from this runner’s own AI Studio install.</p>') : `<div class="actions form-actions">${button('Revoke runner', 'revoke-runner', id, 'danger')}</div>`}`);
+  selectedRunnerId = id;
+  if (canEditRunner(runner)) return openLocalAccounts();
+  render();
+}
+
+function renderRunner(runner) {
+  const editable = canEditRunner(runner);
+  const profiles = editable ? routingProfiles : (runner.profiles ?? []).filter(p => p.harness === 'routing')
+    .map(p => ({ name: p.account, entries: p.choices ?? [], security: p.security, defaultEffort: p.defaultEffort }));
+  const demoRows = (runner.profiles ?? []).filter(p => p.harness === 'demo')
+    .map(p => `<li class="runner-setting"><strong>${escape(p.account)}</strong></li>`).join('');
+  const profileRows = demoRows + profiles.map(profile => `<li class="runner-setting">
+    <div><strong>${escape(profile.name)}</strong>
+      <p class="muted">${escape([routingSecurity[profile.security], profile.defaultEffort ? `Default effort ${profile.defaultEffort}` : null].filter(Boolean).join(' · '))}</p>
+      <ol>${profile.entries.map(entry => `<li>${escape(entry.model)} · ${escape(
+        localAccountProfiles.find(p => editable && p.id === entry.accountId)?.account ?? entry.account ?? 'Account')}
+        ${entry.reservePercent ? ` · ${entry.reservePercent}% reserve` : ''}</li>`).join('')}</ol>
+    </div>${editable ? button('Edit profile', 'edit-routing-profile', profile.id) : ''}
+  </li>`).join('');
+  const accounts = editable ? localAccountProfiles : (runner.profiles ?? []).filter(p => !isRunnerProfile(p));
+  const accountRows = accounts.filter(profile => !isRunnerProfile(profile)).map(profile => `<li class="runner-setting">
+    <div><strong>${escape(profile.account)}</strong><p class="muted">${escape(accountLabels[profile.harness] ?? profile.harness)}</p></div>
+    ${editable ? `<div class="actions">${badge(profile.status)}
+      ${button('Rename', 'rename-account', profile.id)}
+      ${['managed', 'unavailable'].includes(profile.status) ? '' : button(profile.status === 'signed-in' ? 'Sign in again' : 'Sign in', 'sign-in-account', profile.id)}</div>` : ''}
+  </li>`).join('');
+  const heartbeat = runner.lastSeen
+    ? `${runnerOnline(runner) ? 'Online' : 'Offline'} · Last seen ${time(runner.lastSeen)}`
+    : awaitingFirstConnection;
+  return header(runner.name, heartbeat, button('Back to runners', 'runner-list'))
+    + (editable && runnerSettingsState ? `<p role="status" class="muted">${escape(runnerSettingsState)}</p>` : '')
+    + panel('Profiles', profileRows ? `<ul class="list">${profileRows}</ul>` : '<p class="runner-setting muted">No routing profiles yet.</p>',
+      editable ? button('New profile', 'edit-routing-profile', '', 'primary') : '')
+    + panel('Accounts', accountRows ? `<ul class="list">${accountRows}</ul>` : '<p class="runner-setting muted">No accounts yet.</p>',
+      editable ? button('Add account', 'add-local-account') : '')
+    + (editable ? '' : '<p class="subtext">Configure accounts and profiles on this runner’s own computer.</p>')
+    + (!runner.builtIn ? button('Revoke runner', 'revoke-runner', runner.id, 'danger') : '');
 }
 
 const activityTabs = { activities: 'Activities', workflows: 'Workflows', watchers: 'Watchers', people: 'People' };
@@ -1920,18 +2305,43 @@ function activityUrl(section, suffix = '') {
   return companyUrl('/' + section + (suffix ? '/' + suffix : ''));
 }
 
-function activityStatus(value) {
+function activityKindName(kind) {
+  return {
+    run: 'Execution run',
+    'run-review': 'Run review',
+    'pull-request-review': 'Pull request review',
+    'pull-request-update': 'Pull request update',
+    'policy-change': 'Policy change',
+  }[kind] ?? String(kind ?? '').replaceAll('-', ' ');
+}
+
+function activityStatus(value, kind) {
   const display = {
-    pending: 'Waiting for checks', ready: 'Ready',
+    pending: 'Waiting for checks', ready: 'Ready', run_queued: 'Queued', run_review_ready: 'Awaiting run review',
     waiting: 'Waiting for gate', awaiting: 'Awaiting approval', awaiting_approval: 'Awaiting approval',
     pending_approval: 'Awaiting approval', pending_checks: 'Waiting for checks', draft: 'Draft',
     active: 'Active', inactive: 'Superseded', accepted: 'Approved', rejected: 'Rejected',
   };
-  return display[value] ?? labels[value] ?? String(value || '').replaceAll('_', ' ');
+  return display[activityStatusKey(value, kind)] ?? labels[value] ?? String(value || '').replaceAll('_', ' ');
 }
 
-function activityBadge(value) {
-  return `<span class="badge" data-status="${escape(value)}">${escape(activityStatus(value))}</span>`;
+function activityStatusKey(status, kind) {
+  if (status === 'ready' && kind === 'run') return 'run_queued';
+  if (status === 'ready' && kind === 'run-review') return 'run_review_ready';
+  return status;
+}
+
+function activityBadge(value, kind) {
+  return `<span class="badge" data-status="${escape(value)}">${escape(activityStatus(value, kind))}</span>`;
+}
+
+function activitySource(activity) {
+  if (['pull-request-update', 'pull-request-review'].includes(activity.kind) &&
+      /^https:\/\/github\.com\/[A-Za-z0-9-]+\/[A-Za-z0-9_.-]+\/pull\/[1-9]\d*(?:#pullrequestreview-\d+)?$/.test(activity.reference)) {
+    const label = activity.reference.includes('#') ? 'Open PR review' : 'Open pull request';
+    return `<a class="button" href="${escape(activity.reference)}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+  }
+  return activity.evidence?.workId ? button('Open work', 'open-work', activity.evidence.workId) : '';
 }
 
 function activityTeamName(id) {
@@ -1985,14 +2395,14 @@ function renderActivity() {
 }
 
 function renderActivityList({ activities }) {
-  const statuses = [...new Set(activities.map(({ status }) => status))];
+  const statuses = [...new Set(activities.map(({ status, kind }) => activityStatusKey(status, kind)))];
   const filter = `<label class="activity-filter"><span class="muted">Status</span>
     <select id="activity-status-filter">${option('', 'All statuses', state.activity.filter)}
       ${statuses.map((status) => option(status, activityStatus(status), state.activity.filter)).join('')}</select></label>`;
-  const records = activities.filter((activity) => !state.activity.filter || activity.status === state.activity.filter);
-  const list = records.length ? `<ul class="list">${records.map((activity) => row(activity.title,
-    `${escape(activity.kind)} · ${escape(activityTeamName(activity.teamId))} · ${escape(time(activity.startedAt || activity.createdAt))}`,
-    activityBadge(activity.status), 'open-activity', activity.id,
+  const records = activities.filter(({ status, kind }) => !state.activity.filter || activityStatusKey(status, kind) === state.activity.filter);
+  const list = records.length ? `<ul class="list activity-list">${records.map((activity) => row(activity.title,
+    `${escape(activityKindName(activity.kind))} · ${escape(activityTeamName(activity.teamId))} · ${escape(time(activity.finishedAt || activity.startedAt || activity.createdAt))}`,
+    `<div class="actions">${activityBadge(activity.status, activity.kind)}${activitySource(activity)}</div>`, 'open-activity', activity.id,
   )).join('')}</ul>` : empty(activities.length ? 'No activities with this status' : 'No activities recorded yet',
     activities.length ? '' : 'Record a release, build, review, incident, or another outcome.', '', '◷');
   return panel('Activity log', list, filter);
@@ -2209,7 +2619,7 @@ function activityRecordDetails(activity) {
     : activity.evidence;
   const descriptions = Object.entries(activity.checks ?? {});
   return `<div class="activity-meta">
-      ${activityBadge(activity.status)} <span class="muted">${escape(activity.kind)} · Revision ${escape(activity.revision)}</span>
+      ${activityBadge(activity.status, activity.kind)} <span class="muted">${escape(activityKindName(activity.kind))} · Revision ${escape(activity.revision)}</span>
     </div>
     ${activity.reference ? `<p class="subtext activity-evidence detail-meta">Reference <code>${escape(activity.reference)}</code></p>` : ''}
     ${evidence ? `<div class="detail-section activity-evidence"><h3>Evidence</h3><pre class="activity-payload">${escape(evidence)}</pre></div>` : ''}
@@ -2246,7 +2656,7 @@ async function openActivity(id) {
     button(controlNames[action], 'transition-activity', `${activity.id}:${action}`, action === 'start' ? 'primary' : '')).join('');
   const source = activity.kind === 'policy-change' && activity.sourceId
     ? button('View policy proposal', 'activity-policy-source', activity.sourceId)
-    : activity.evidence?.workId ? button('View source work', 'open-work', activity.evidence.workId) : '';
+    : activitySource(activity);
   const workflowSummary = workflow ? `<div class="detail-section"><h3>${escape(workflow.name)}</h3>
     <p class="muted">Workflow version ${escape(workflow.version)} · ${escape(activityTeamName(activity.teamId))}</p>
     ${activityStepRows(workflow.steps ?? [], activity.stepIndex, activity.status)}</div>` : '';
@@ -2451,11 +2861,16 @@ function selectView(view) {
   if (view === 'approvals') refreshReviewer();
   if (view === 'inbox' && state.companyId) refreshChats();
   if (view === 'chat') refreshGuestChats();
+  if (view === 'usage') refreshUsage();
   if (leavingReviewer) refresh();
 }
 
 const actions = {
   'chat-new': chatNewForm,
+  'chat-hide': hideChat,
+  'chat-refresh': refreshChats,
+  'chat-clear-search': () => { state.chats.query = ''; render(); $('#chat-search')?.focus(); },
+  'chat-history': () => { state.chats.mobileHistory = true; render(); $('#chat-search')?.focus(); },
   'chat-sign-out': () => {
     state.chatGuest = { token: '', company: null };
     state.chats = chatState();
@@ -2473,6 +2888,8 @@ const actions = {
     chat.draft = prefix + chat.draft.slice(chat.mention.end);
     chat.mention = null;
     input.value = chat.draft;
+    saveChatDraft(chat);
+    sizeChatDraft();
     $('#chat-mentions').innerHTML = '';
     input.focus();
     input.setSelectionRange(prefix.length, prefix.length);
@@ -2549,9 +2966,9 @@ const actions = {
   },
   'new-work-repository': workRepositoryForm,
   'edit-checkout-scope': checkoutScopeForm,
-  'edit-issue-repository': issueRepositoryForm,
   'open-org-unit': openOrgUnit,
   'open-org-role': openOrgRole,
+  'edit-role-staffing': editRoleStaffing,
   'add-team-agent': agentForm,
   'edit-agent-assignment': editAgentAssignment,
   'goto-organization': () => { dialog.close(); selectView('organization'); },
@@ -2604,6 +3021,9 @@ const actions = {
   'new-runner': runnerForm,
   'local-accounts': openLocalAccounts,
   'add-local-account': addLocalAccount,
+  'refresh-usage': refreshUsage,
+  'runner-list': () => { selectedRunnerId = null; render(); },
+  'edit-routing-profile': editRoutingProfile,
   'rename-account': renameLocalAccount,
   'sign-in-account': (id) => {
     const profile = localAccountProfiles.find(item => item.id === id);
@@ -2680,6 +3100,7 @@ document.addEventListener('change', (event) => {
     const asked = state.chats.asked;
     if (event.target.checked) asked.add(event.target.value);
     else asked.delete(event.target.value);
+    saveChatDraft(state.chats);
     return;
   }
   if (event.target.matches('#issue-filters select')) {
@@ -2705,10 +3126,17 @@ document.addEventListener('change', (event) => {
 });
 
 document.addEventListener('input', event => {
+  if (event.target.id === 'chat-search') {
+    state.chats.query = event.target.value;
+    render();
+    return;
+  }
   if (event.target.id !== 'chat-draft') return;
   const chat = state.chats;
   const input = event.target;
   chat.draft = input.value;
+  saveChatDraft(chat);
+  sizeChatDraft();
   const partial = /(?:^|\s)@([^@\n]{0,100})$/.exec(input.value.slice(0, input.selectionStart));
   chat.mention = partial ? { start: input.selectionStart - partial[1].length - 1,
     end: input.selectionStart, query: partial[1].trimStart().toLowerCase() } : null;
@@ -2728,20 +3156,37 @@ document.addEventListener('submit', async (event) => {
     const selected = chat.selected;
     const message = chat.draft.trim();
     if (!message || chat.sending) return;
-    chat.sending = true;
+    const payload = { body: message, askAgents: [...chat.asked].sort() };
+    const signature = JSON.stringify(payload);
+    const retry = chat.retry?.signature === signature ? chat.retry : { signature, operationId: crypto.randomUUID() };
+    chat.retry = retry;
+    chat.sending = { selected };
+    chat.sendError = '';
+    saveChatDraft(chat);
     render();
     try {
-      await chatRequest(`/${selected}`, { body: message, askAgents: [...chat.asked] });
+      await chatRequest(`/${selected}`, { ...payload, operationId: retry.operationId });
       if (state.chats === chat && chat.selected === selected) {
-        if (chat.draft.trim() === message) chat.draft = '';
-        chat.mention = null;
-        chat.asked.clear();
+        if (JSON.stringify({ body: chat.draft.trim(), askAgents: [...chat.asked].sort() }) === signature) {
+          chat.draft = '';
+          chat.mention = null;
+          chat.asked.clear();
+        }
+        if (chat.retry?.operationId === retry.operationId) chat.retry = null;
+        saveChatDraft(chat);
         await refreshChats();
+      } else if (state.chats === chat) {
+        const saved = readChatDraft(chat, selected);
+        if (saved.retry?.operationId === retry.operationId) {
+          delete saved.retry;
+          const unchanged = JSON.stringify({ body: saved.text?.trim(), askAgents: (saved.asks ?? []).sort() }) === signature;
+          writeChatDraft(chat, selected, unchanged ? null : saved);
+        }
       }
     } catch (error) {
-      chat.error = error.message;
+      if (state.chats === chat && chat.selected === selected) chat.sendError = error.message;
     } finally {
-      chat.sending = false;
+      chat.sending = null;
       if (state.chats === chat) render();
     }
     return;

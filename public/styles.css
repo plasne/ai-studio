@@ -86,10 +86,54 @@ h3 {font-size:15px; font-weight:680}
 .chat-post-meta {display:flex;align-items:center;flex-wrap:wrap;gap:6px}
 .chat-post-meta time {color:var(--muted);font-size:12px}
 .chat-post p {margin:5px 0 0;white-space:pre-wrap}
+.chat-post .chat-markdown {margin:5px 0 0; line-height:1.5}
+.chat-post .chat-markdown :is(p, ul, ol, blockquote, pre) {margin:0 0 .65em;white-space:normal}
+.chat-post .chat-markdown pre {white-space:pre;overflow:auto;max-width:100%}
+.chat-post .chat-markdown > :last-child {margin-bottom:0}
 .chat-composer {border-top:1px solid var(--line)}
 .chat-composer textarea {width:100%;border:1px solid var(--line);border-radius:8px;padding:8px;resize:vertical;font:inherit}
 .chat-send-actions {justify-content:space-between}
 .chat-ask {display:flex;gap:8px;flex-wrap:wrap;border:0;margin:0;padding:0}
+.chat-layout {grid-template-columns:minmax(230px,292px) minmax(0,1fr);overflow:hidden;border-radius:16px}
+.chat-layout .chat-history {background:#fbfcfa;min-width:0}
+.chat-history-tools {display:grid;gap:12px;padding:16px;border-bottom:1px solid var(--line)}
+.chat-history-tools .button {justify-self:start;min-height:44px}
+.chat-history-tools input {width:100%;min-height:44px;border:1px solid #71877d;border-radius:8px;padding:0 12px;background:white;color:var(--ink)}
+.chat-list-item {min-height:76px;border-inline-start:3px solid transparent;gap:4px;padding:12px 14px}
+.chat-list-item[aria-current=true] {border-inline-start-color:#185b48;background:#e8f2ea}
+.chat-row-top {display:flex;justify-content:space-between;min-width:0;gap:8px}
+.chat-row-top strong {color:var(--ink);overflow:hidden;text-overflow:ellipsis}
+.chat-row-top time {flex-shrink:0;font-size:11px}
+.chat-participants,.chat-preview {font-size:13px}
+.chat-heading {display:flex;align-items:start;justify-content:space-between;gap:16px;background:#fff}
+.chat-heading h2 {margin:0;overflow-wrap:anywhere}
+.chat-heading p {font-size:14px;overflow-wrap:anywhere}
+.chat-more {position:relative;flex-shrink:0}
+.chat-more summary {display:flex;align-items:center;min-height:44px;padding:0 12px;border:1px solid #71877d;border-radius:8px;cursor:pointer}
+.chat-more .button {position:absolute;right:0;top:calc(100% + 6px);z-index:1;background:white;white-space:nowrap}
+.chat-timeline {height:clamp(230px,54dvh,710px);background:#fff;padding:20px clamp(16px,3vw,36px);gap:20px}
+.chat-post {font-size:16px;line-height:1.5;padding:14px 16px;border-radius:14px;background:#f5f8f5;max-width:min(94%,740px)}
+.chat-post--mine {background:#e9f3ec}
+.chat-post-meta {font-size:13px;margin-bottom:6px}
+.chat-activity {padding:8px 18px;font-size:13px;color:var(--muted);border-top:1px solid var(--line)}
+.chat-empty-message,.chat-shortcuts {color:var(--muted);font-size:13px}
+.chat-shortcuts {margin:6px 0 0}
+.chat-composer {background:white}
+.chat-composer textarea {display:block;min-height:44px;max-height:min(13em,30dvh);resize:none;overflow:auto;border-color:#71877d;padding:10px 12px}
+.chat-composer .chat-send-actions {margin-top:10px;gap:12px}
+.chat-composer .button {min-height:44px}
+.chat-layout :focus-visible {outline:3px solid #185b48;outline-offset:2px}
+.chat-notice {display:flex;align-items:center;gap:12px;margin-bottom:12px}
+.button--chat-back {display:none}
+@media(max-width:824px) {
+  .chat-layout {grid-template-columns:minmax(0,1fr)}
+  .chat-layout .chat-history {max-height:none;border-inline-end:0}
+  .chat-layout--selected .chat-history,.chat-layout:not(.chat-layout--selected) .chat-detail {display:none}
+  .chat-layout .button--chat-back {display:inline-flex;min-height:44px;margin-bottom:8px}
+  .chat-timeline {height:clamp(180px,44dvh,600px)}
+  .chat-composer,.chat-heading {padding:12px}
+  .chat-shortcuts {display:none}
+}
 .chat-ask legend {font-size:13px;color:var(--muted)}
 .chat-mentions {margin:5px 0 8px}
 @media(max-width:600px) {.chat-layout {grid-template-columns:1fr}.chat-layout aside {max-height:195px;overflow:auto;border-inline-end:0;border-bottom:1px solid var(--line)}}
@@ -202,6 +246,11 @@ dialog.document-dialog {width:calc(100vw - 28px); height:calc(100dvh - 28px); ma
 .run-details summary>.badge {margin-left:5px}
 .run-body {padding:8px 10px 11px; border-top:1px solid var(--line)}
 .run-body h4 {margin:9px 0 0; font-size:13px}
+.run-updates {margin:7px 0 10px; padding-inline-start:20px; overflow-wrap:anywhere}
+.run-updates li + li {margin-top:5px}
+@media (max-width: 640px) {
+  .activity-list .list-row {grid-template-columns:minmax(0, 1fr)}
+}
 .run-body .nested {margin-top:7px}
 .run-body .nested summary {background:var(--paper); padding:5px 8px; border-radius:5px; font-size:13px; font-weight:650}
 .error {color:var(--danger)}
@@ -333,3 +382,38 @@ button.org-disclosure:hover {background:var(--paper)}
 @media(max-width:660px) {
   .page-header:has(.actions) {flex-wrap:wrap}
 }
+
+
+.runner-usage-account {display:grid; gap:8px; padding:16px;}
+.runner-usage-account + .runner-usage-account {border-top:1px solid var(--line);}
+.runner-usage-account p {margin:0;}
+.usage-account-heading, .usage-window > div {display:flex; align-items:baseline; justify-content:space-between; gap:12px; flex-wrap:wrap;}
+.usage-account-heading .muted {margin-inline-start:8px;}
+.usage-windows {display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr)); gap:12px;}
+.usage-window {display:grid; gap:4px; min-width:0;}
+.usage-window progress {width:100%; height:8px;}
+
+.runner-setting {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem 1.25rem;
+  padding: 1rem 1.25rem;
+}
+.runner-setting + .runner-setting { border-top: 1px solid var(--line); }
+.runner-setting > div:first-child { min-width: min(100%, 16rem); overflow-wrap: anywhere; }
+.runner-setting > .actions { flex-wrap: wrap; }
+.runner-setting p { margin: 0.25rem 0 0; }
+.runner-setting ol { margin: 0.45rem 0 0; padding-inline-start: 1.35rem; }
+.routing-entry {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
+  gap: 0.75rem;
+  margin: 0 0 0.75rem;
+  padding: 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+}
+.routing-entry .field { margin: 0; min-width: 0; }
+.routing-entry .actions { grid-column: 1 / -1; flex-wrap: wrap; }

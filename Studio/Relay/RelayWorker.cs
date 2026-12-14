@@ -9,10 +9,10 @@ namespace AiStudio.Relay;
 
 internal sealed record RelayRun(Guid Id, Guid LeaseToken, string ProfileId, RelayWork Work,
     RelayAgent? Agent, RelayCheckpoint? Checkpoint, RelayMessage[]? Messages, RelayRepository? CompanyRepository = null,
-    string? Instructions = null, string[]? SparsePaths = null, string? ParentBrief = null);
+    string? Instructions = null, string[]? SparsePaths = null, string? ParentBrief = null, Guid? RunnerId = null);
 internal sealed record RelayRepository(string Alias, string? Revision, string[]? SkillDirectories = null);
 internal sealed record RelayWork(string Title, string? Description, string? Repository, string? ReviewNote, string? TrackerUrl = null);
-internal sealed record RelayAgent(string Name, string? Role, string? Responsibilities);
+internal sealed record RelayAgent(string Name, string? Role, string? Responsibilities, JsonElement? ModelPreferences = null);
 internal sealed record RelayMessage(Guid Id, string FromType, string Body);
 internal sealed record RelayCheckpoint(string Handoff, string? Workspace, string? Repository, string? BaseCommit,
     string? Patch, string? PatchUnavailable, DateTimeOffset? CreatedAt,
@@ -20,6 +20,9 @@ internal sealed record RelayCheckpoint(string Handoff, string? Workspace, string
 
 public static class RelayWorker
 {
+    private static JsonElement? Preference(RelayAgent? agent, Guid? runnerId, string profileId) =>
+        runnerId is Guid runner ? agent?.ModelPreferences?.Property(ModelPreferenceTool.Key(runner, profileId)) : null;
+
     private static readonly TimeSpan RetryInterval = TimeSpan.FromMilliseconds(2500);
     private static readonly TimeSpan ClaimFallbackInterval = TimeSpan.FromSeconds(15);
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
@@ -31,9 +34,9 @@ public static class RelayWorker
 
     public static async Task RunConnectedAsync(string serverOrigin, string profilePath, CancellationToken cancellationToken)
         => await RunAsync(serverOrigin, await RelayConfigFile.ReadTokenAsync(profilePath, cancellationToken),
-            profilePath, cancellationToken);
+            profilePath, cancellationToken, publishProviderUsage: true);
 
-    public static async Task RunAsync(string serverOrigin, string token, string? profilePath, CancellationToken cancellationToken)
+    public static async Task RunAsync(string serverOrigin, string token, string? profilePath, CancellationToken cancellationToken, bool publishProviderUsage = false)
     {
         var server = ValidateOrigin(serverOrigin);
         if (string.IsNullOrWhiteSpace(token)) throw new InvalidOperationException("Relay token is missing.");
@@ -41,15 +44,46 @@ public static class RelayWorker
         var configFile = new RelayConfigFile(profilePath);
         RelayConfig? current = null;
         var claimLanes = false;
+        IReadOnlyDictionary<ProviderProfile, LocalAccounts.ProviderUsage?> providerUsage =
+            new Dictionary<ProviderProfile, LocalAccounts.ProviderUsage?>();
+
+        async Task ReadUsageAsync(CancellationToken ct)
+        {
+            var accounts = Volatile.Read(ref current)?.Profiles.Values.Where(account => account.Harness is "codex" or "claude").ToArray() ?? [];
+            var readings = new Dictionary<ProviderProfile, LocalAccounts.ProviderUsage?>();
+            foreach (var account in accounts)
+                readings[account] = account.Harness == "claude" ? await LocalAccounts.ReadClaudeUsageAsync(account, ct)
+                    : await LocalAccounts.ReadCodexUsageAsync(account, ct);
+            Volatile.Write(ref providerUsage, readings);
+        }
 
         async Task HeartbeatAsync()
         {
             var config = await configFile.LoadAsync(cancellationToken);
             var reply = await connection.PostAsync("/heartbeat", new
             {
-                profiles = config.Profiles.Values.Select(p => new { p.Id, p.Harness, p.Account }),
+                profiles = config.Profiles.Values.Select(p => (object)new {
+                    p.Id, p.Harness, p.Account, p.SandboxMode,
+                    usage = Volatile.Read(ref providerUsage).GetValueOrDefault(p)
+                        ?? (p.Harness == "claude" ? ModelRouting.ObservedClaudeUsage(p) : null)
+                })
+                    .Concat(config.RoutingProfiles.Values.Select(p => (object)new
+                    {
+                        p.Id, harness = "routing", account = p.Name, p.Security, p.DefaultEffort,
+                        supportsConversation = p.Entries.Any(e => ConversationHarness.Supports(config.Profiles[e.AccountId].Harness)),
+                        choices = p.Entries.Select(e => new
+                        {
+                            e.Model, e.AccountId, account = config.Profiles[e.AccountId].Account,
+                            harness = config.Profiles[e.AccountId].Harness, e.Effort, e.ReservePercent
+                        })
+                    })),
                 repositories = config.Repositories.Keys,
             }, cancellationToken);
+            if (current is null && reply.Property("previousUsage").ValueKind == JsonValueKind.Object)
+                foreach (var snapshot in reply.Property("previousUsage").EnumerateObject())
+                    if (config.Profiles.TryGetValue(snapshot.Name, out var account) && account.Harness == "claude"
+                        && snapshot.Value.Deserialize<LocalAccounts.ProviderUsage>(Json) is { } usage)
+                        ModelRouting.RestoreClaudeUsage(account, usage);
             claimLanes = reply.TryGetProperty("claimLanes", out var lanes) && lanes.ValueKind == JsonValueKind.True;
             Volatile.Write(ref current, config);
         }
@@ -65,13 +99,17 @@ public static class RelayWorker
         }
 
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var workSlots = int.TryParse(Environment.GetEnvironmentVariable("STUDIO_RELAY_WORK_SLOTS"), out var configuredSlots)
+            ? Math.Clamp(configuredSlots, 1, 4) : 1;
         var heartbeatLoop = RepeatAsync(TimeSpan.FromSeconds(10),
             () => WarnOnErrorAsync(HeartbeatAsync, stop.Token), stop.Token);
-        var workWakes = CreateWakeChannel();
+        var usageLoop = publishProviderUsage ? RepeatAsync(TimeSpan.FromSeconds(60),
+            () => WarnOnErrorAsync(() => ReadUsageAsync(stop.Token), stop.Token), stop.Token) : Task.CompletedTask;
+        var workWakes = Enumerable.Range(0, workSlots).Select(_ => CreateWakeChannel()).ToArray();
         var chatWakes = CreateWakeChannel();
         var wakeLoop = connection.ListenForWakeAsync(() =>
         {
-            workWakes.Writer.TryWrite(true);
+            foreach (var wakes in workWakes) wakes.Writer.TryWrite(true);
             chatWakes.Writer.TryWrite(true);
         }, stop.Token);
         Console.WriteLine($"AI Studio relay connected to {server}.");
@@ -111,24 +149,24 @@ public static class RelayWorker
 
         if (!claimLanes)
         {
-            try { await ConsumeAsync(null, workWakes.Reader); }
+            try { await ConsumeAsync(null, workWakes[0].Reader); }
             finally
             {
                 await stop.CancelAsync();
-                await Task.WhenAll(heartbeatLoop, wakeLoop);
+                await Task.WhenAll(heartbeatLoop, wakeLoop, usageLoop);
             }
             return;
         }
-        var workLoop = ConsumeAsync("work", workWakes.Reader);
-        var chatLoop = ConsumeAsync("chat", chatWakes.Reader);
+        var claimLoops = workWakes.Select(wakes => ConsumeAsync("work", wakes.Reader))
+            .Append(ConsumeAsync("chat", chatWakes.Reader)).ToArray();
         try
         {
-            await await Task.WhenAny(workLoop, chatLoop);
+            await await Task.WhenAny(claimLoops);
         }
         finally
         {
             await stop.CancelAsync();
-            await Task.WhenAll(workLoop, chatLoop, heartbeatLoop, wakeLoop);
+            await Task.WhenAll(claimLoops.Concat([heartbeatLoop, wakeLoop, usageLoop]));
         }
     }
 
@@ -180,11 +218,11 @@ public static class RelayWorker
             {
                 await RenewAsync();
                 cancellation.Token.ThrowIfCancellationRequested();
-                if (!config.Profiles.TryGetValue(conversation.ProfileId, out var profile))
-                    throw new InvalidOperationException("This conversation profile is no longer configured on the relay.");
                 var tools = new RunToolsConnection($"{connection.Origin}/api/run-tools/conversation/{conversation.Id:D}",
                     conversation.LeaseToken.ToString("D"));
-                outcome = await ConversationHarness.ExecuteAsync(profile, conversation, tools, cancellation.Token);
+                outcome = await ModelRouting.ExecuteAsync(config, conversation.ProfileId, Preference(conversation.Agent, conversation.RunnerId, conversation.ProfileId), true,
+                    (profile, observe) => ConversationHarness.ExecuteAsync(profile, conversation, tools, cancellation.Token, observe),
+                    cancellation.Token);
             }
             catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
             {
@@ -278,25 +316,36 @@ public static class RelayWorker
         {
             HarnessOutcome outcome;
             Guid[] includedMessages = [];
+            string? accountProfileId = null;
             try
             {
                 await RenewAsync();
-                if (!config.Profiles.TryGetValue(run.ProfileId, out var profile))
-                    throw new InvalidOperationException("This profile is no longer configured on the relay.");
                 cancellation.Token.ThrowIfCancellationRequested();
                 var prepared = await GitWorkspace.PrepareAsync(config, run, cancellation.Token);
                 logs.Add($"Workspace: {prepared.DirectoryPath}\n");
                 if (prepared.Repository is not null) logs.Add($"Work repository {prepared.Repository} pinned to {prepared.BaseCommit}.\n");
                 if (prepared.Company is { } company) logs.Add($"Company repository {company.Alias} pinned to {company.Commit}.\n");
-                using var skills = await RepositorySkills.PrepareAsync(prepared, profile.Harness, text => logs.Add(text), cancellation.Token);
-                Volatile.Write(ref workspace, prepared with { StagedSkillPaths = skills.StagedPaths });
-                var (prompt, messages) = Harness.MakePrompt(run, prepared.HandoffFile, skills.StagedPaths, prepared.IsSparse);
-                includedMessages = messages;
                 var tools = run.Agent is not null
                     ? new RunToolsConnection($"{connection.Origin}/api/run-tools/{run.Id:D}", run.LeaseToken.ToString("D"))
                     : null;
-                outcome = await Harness.ExecuteAsync(profile, prompt, prepared.DirectoryPath, logs.Add, tools, cancellation.Token,
-                    skills.PluginDirectory, run.Instructions);
+                outcome = await ModelRouting.ExecuteAsync(config, run.ProfileId, Preference(run.Agent, run.RunnerId, run.ProfileId), false,
+                    async (profile, observe) =>
+                    {
+                        if (profile.Model is not null) accountProfileId = profile.Id;
+                        if (profile.Model is not null)
+                            logs.Add($"Runner account {profile.Id} · {profile.Model} · {profile.ReasoningEffort ?? "provider default"}\n");
+                        if (profile.SandboxMode is string sandbox)
+                            logs.Add($"Codex execution sandbox: {sandbox}\n");
+                        using var skills = await RepositorySkills.PrepareAsync(prepared, profile.Harness, text => logs.Add(text), cancellation.Token);
+                        Volatile.Write(ref workspace, prepared with { StagedSkillPaths = skills.StagedPaths });
+                        var (prompt, messages) = Harness.MakePrompt(run, prepared.HandoffFile, skills.StagedPaths, prepared.IsSparse);
+                        includedMessages = messages;
+                        return await Harness.ExecuteAsync(profile, prompt, prepared.DirectoryPath, (output, fromStdout) =>
+                        {
+                            logs.Add(output, fromStdout);
+                            if (fromStdout) observe?.Invoke(output);
+                        }, tools, cancellation.Token, skills.PluginDirectory, run.Instructions);
+                    }, cancellation.Token);
             }
             catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
             {
@@ -323,14 +372,15 @@ public static class RelayWorker
             {
                 run.LeaseToken, outcome.Status, result = outcome.Result ?? handoff, outcome.Error,
                 checkpoint = latestCheckpoint,
+                accountProfileId,
                 acknowledgedIds = outcome.Status == "succeeded" ? includedMessages : null,
             };
             for (var attempt = 0; attempt < 3 && !lease.IsCancellationRequested; attempt++)
             {
                 try
                 {
-                    await connection.PostAsync(route + "/finish", finish, lease.Token);
-                    Console.WriteLine($"Run {run.Id:D} {outcome.Status}.");
+                    var recorded = await connection.PostAsync(route + "/finish", finish, lease.Token);
+                    Console.WriteLine($"Run {run.Id:D} {recorded.Property("status").Optional() ?? outcome.Status}.");
                     break;
                 }
                 catch (Exception error)

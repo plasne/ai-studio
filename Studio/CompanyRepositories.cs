@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using Npgsql;
 using static AiStudio.Input;
@@ -105,7 +106,7 @@ internal sealed partial class CompanyRepositories(NpgsqlDataSource database, str
                 """, [companyId, alias], ct) is not null)
             {
                 Require(!inferAlias, 409, "That repository name is already in use. Open the existing repository to link a local checkout.");
-                Require(tracker is null && checkout is not null, 409, "This alias is already registered. Change its issue source in repository settings.");
+                Require(tracker is null && checkout is not null, 409, "This alias is already registered. Link its local Git checkout.");
                 ProfileEditor.MapRepository(_profilePath, alias, checkout!);
                 return new { alias };
             }
@@ -126,6 +127,58 @@ internal sealed partial class CompanyRepositories(NpgsqlDataSource database, str
         }
         if (cluster.IsFollower) return await SaveAsync(companyId, alias, checkout!, requested, false, ct);
         return await cluster.WriteAsync(() => SaveAsync(companyId, alias, checkout!, requested, true, ct));
+    }
+
+    internal async Task RefreshIssueSourcesAsync(Cluster cluster, NpgsqlConnection conn, Guid company,
+        string? alias, CancellationToken ct)
+    {
+        if (!cluster.IsLeader) return;
+        var missing = await ManyAsync(conn, null, """
+            SELECT id,alias FROM company_work_repositories
+            WHERE company_id=$1 AND tracker_repository IS NULL AND ($2::text IS NULL OR alias=$2)
+            """, [company, alias], ct);
+        if (missing.Count == 0) return;
+
+        JsonObject? mappings;
+        try { mappings = ProfileEditor.Read(_profilePath)["repositories"] as JsonObject; }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
+        {
+            return;
+        }
+        if (mappings is null) return;
+        var detected = new List<(Guid Id, string Repository)>();
+        foreach (var repository in missing)
+        {
+            if (mappings[repository.TextValue("alias")!] is not JsonValue value ||
+                !value.TryGetValue<string>(out var path) || string.IsNullOrWhiteSpace(path)) continue;
+            string checkout;
+            try { checkout = ProfileEditor.ResolveRepositoryPath(_profilePath, path); }
+            catch (Exception error) when (error is ArgumentException or NotSupportedException) { continue; }
+            var origin = await GitHubWorkTracker.RepositoryFromOriginAsync(checkout, ct);
+            if (origin is not null) detected.Add((repository.GuidValue("id"), origin));
+        }
+        if (detected.Count == 0) return;
+
+        try
+        {
+            await cluster.WriteAsync(async () =>
+            {
+                await using var tx = await conn.BeginTransactionAsync(ct);
+                var source = await CompanyConfiguration.RequireCheckoutAsync(conn, tx, company, ct);
+                foreach (var (id, repository) in detected)
+                    await ExecuteAsync(conn, tx, """
+                        UPDATE company_work_repositories SET tracker_repository=$3
+                        WHERE company_id=$1 AND id=$2 AND tracker_repository IS NULL
+                        """, [company, id, repository], ct);
+                await CompanyConfiguration.RecordAsync(conn, tx, company, source, "detect GitHub issue repositories", ct);
+                await tx.CommitAsync(CancellationToken.None);
+                return null;
+            });
+        }
+        catch (ApiError error) when (error.Status == 409)
+        {
+            // The leader or company checkout may be changing. A later lookup will try again.
+        }
     }
 
     private static async Task<string> InferAliasAsync(NpgsqlConnection conn, Guid company, string? checkout, string? tracker, CancellationToken ct)

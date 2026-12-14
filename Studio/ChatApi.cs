@@ -21,7 +21,7 @@ internal sealed class ChatApi(NpgsqlDataSource database)
         var identity = await IdentifyAsync(conn, token, isOperator, ct);
         if (parts is ["api", "chats", "session"] && method == "GET")
             return new { identity.Name, companyId = identity.Company };
-        Require(parts.Length is 3 or 4, 404, "Chat route not found.");
+        Require(parts.Length is 3 or 4 || parts.Length == 5 && parts[4] == "hide" && method == "POST", 404, "Chat route not found.");
         var company = Id(parts[2], "Company");
         Require(identity.Company is null || identity.Company == company, 404, "Company not found.");
         await Organization.RequireCompanyAsync(conn, company, ct);
@@ -33,6 +33,22 @@ internal sealed class ChatApi(NpgsqlDataSource database)
         return (await cluster.WriteAsync(async () =>
         {
             await using var tx = await conn.BeginTransactionAsync(ct);
+            var operation = parts.Length != 4 || parts[3] != "people"
+                ? body.Property("operationId").OptionalId("Chat operation") : null;
+            var fingerprint = operation.HasValue ? Digest($"{request.Path.Value}\n{body.GetRawText()}") : "";
+            if (operation is Guid key)
+            {
+                await ExecuteAsync(conn, tx, "SELECT pg_advisory_xact_lock(hashtextextended($1,0))",
+                    [$"{company:D}:{identity.Id}:{key:D}"], ct);
+                var prior = await OneAsync(conn, tx, """
+                    SELECT fingerprint,result FROM chat_operations WHERE company_id=$1 AND actor=$2 AND operation_id=$3
+                    """, [company, identity.Id, key], ct);
+                if (prior is not null)
+                {
+                    Require(prior.TextValue("fingerprint") == fingerprint, 409, "That message operation already has a different payload.");
+                    return prior.JsonValue("result");
+                }
+            }
             object result;
             if (parts.Length == 3)
                 result = await CreateAsync(conn, tx, company, identity, body, ct);
@@ -45,8 +61,13 @@ internal sealed class ChatApi(NpgsqlDataSource database)
             {
                 var thread = Id(parts[3], "Chat");
                 await RequireMemberAsync(conn, tx, company, thread, identity, true, ct);
-                result = await SendAsync(conn, tx, thread, identity, body, ct);
+                result = parts.Length == 5 ? await HideAsync(conn, tx, thread, identity, body, ct)
+                    : await SendAsync(conn, tx, thread, identity, body, ct);
             }
+            if (operation is Guid operationId)
+                await ExecuteAsync(conn, tx, """
+                    INSERT INTO chat_operations(company_id,actor,operation_id,fingerprint,result) VALUES($1,$2,$3,$4,$5)
+                    """, [company, identity.Id, operationId, fingerprint, JsonSerializer.SerializeToElement(result)], ct);
             await tx.CommitAsync(ct);
             return result;
         }))!;
@@ -72,14 +93,23 @@ internal sealed class ChatApi(NpgsqlDataSource database)
             """, [company], ct),
         agents = await ManyAsync(conn, null, """
             SELECT a.id,a.name,EXISTS (SELECT 1 FROM agent_chat_routes cr
-              JOIN runners r ON r.id=cr.runner_id AND r.revoked_at IS NULL WHERE cr.id=a.id) AS can_reply
+              JOIN runners r ON r.id=cr.runner_id AND r.revoked_at IS NULL
+              WHERE cr.id=a.id AND studio_runner_profile_available(r.profiles,cr.profile_id,true)) AS can_reply
             FROM agents a WHERE a.company_id=$1 AND NOT a.execution_worker ORDER BY a.name
             """, [company], ct),
         threads = await ManyAsync(conn, null, """
-            SELECT t.id,t.title,t.updated_at,left(p.body,140) AS preview FROM chat_threads t
+            SELECT t.id,t.title,t.updated_at,left(p.body,140) AS preview, participants.names AS participants FROM chat_threads t
             JOIN chat_members m ON m.thread_id=t.id AND m.kind='human' AND m.participant=$2
             LEFT JOIN LATERAL (SELECT body FROM chat_posts WHERE thread_id=t.id ORDER BY created_at DESC,id DESC LIMIT 1) p ON true
-            WHERE t.company_id=$1 ORDER BY t.updated_at DESC,t.id
+            CROSS JOIN LATERAL (
+              SELECT array_agg(COALESCE(a.name,h.name,'Operator') ORDER BY n.kind,n.participant) AS names
+              FROM chat_members n LEFT JOIN agents a ON n.kind='agent' AND n.participant=a.id::text
+              LEFT JOIN activity_people h ON n.kind='human' AND n.participant=h.id::text
+              WHERE n.thread_id=t.id AND n.participant<>$2
+            ) participants
+            WHERE t.company_id=$1 AND (m.hidden_at IS NULL OR EXISTS (
+                SELECT 1 FROM chat_posts v WHERE v.thread_id=t.id AND v.author<>$2 AND v.created_at>m.hidden_at
+            )) ORDER BY t.updated_at DESC,t.id
             """, [company, identity.Id], ct),
     };
 
@@ -97,15 +127,19 @@ internal sealed class ChatApi(NpgsqlDataSource database)
         var chat = await RequireMemberAsync(conn, null, company, thread, identity, false, ct);
         var olderThan = before.Length == 0 ? (Guid?)null : Id(before, "Message cursor");
         var rows = await ReadPostsAsync(conn, null, thread, olderThan, ct);
+        var posts = rows.Take(PageSize).Reverse().ToArray();
+        foreach (var post in posts)
+            if (post.TextValue("kind") == "agent" && post.TextValue("body") is string markdown)
+                post["bodyHtml"] = DocumentMarkdown.Html(markdown);
         return new
         {
             chat,
-            posts = rows.Take(PageSize).Reverse().ToArray(),
+            posts,
             older = rows.Count > PageSize ? rows[PageSize - 1]["id"] : null,
             members = await ManyAsync(conn, null, """
                 SELECT m.kind,m.participant AS id,
                   CASE WHEN m.participant='operator' THEN 'Operator' ELSE COALESCE(p.name,a.name,'Former participant') END AS name,
-                  (r.id IS NOT NULL) AS can_reply
+                  studio_runner_profile_available(r.profiles,cr.profile_id,true) AS can_reply
                 FROM chat_members m LEFT JOIN activity_people p ON m.kind='human' AND p.id::text=m.participant
                 LEFT JOIN agents a ON m.kind='agent' AND a.id::text=m.participant
                 LEFT JOIN agent_chat_routes cr ON cr.id=a.id LEFT JOIN runners r ON cr.runner_id=r.id AND r.revoked_at IS NULL
@@ -113,7 +147,10 @@ internal sealed class ChatApi(NpgsqlDataSource database)
                 """, [thread], ct),
             replies = await ManyAsync(conn, null, """
                 SELECT DISTINCT ON (t.agent_id) a.name,t.status,t.error FROM conversation_turns t JOIN agents a ON a.id=t.agent_id
-                WHERE t.chat_thread_id=$1 ORDER BY t.agent_id,t.created_at DESC,t.id DESC
+                WHERE t.chat_thread_id=$1 AND t.chat_reply_requested AND (t.status <> 'queued' OR EXISTS (
+                    SELECT 1 FROM runners r WHERE r.id=t.runner_id AND r.revoked_at IS NULL
+                        AND studio_runner_profile_available(r.profiles,t.profile_id,true)
+                )) ORDER BY t.agent_id,t.created_at DESC,t.id DESC
                 """, [thread], ct)
         };
     }
@@ -148,13 +185,29 @@ internal sealed class ChatApi(NpgsqlDataSource database)
             SELECT $1,'human',person FROM unnest($2::text[]) person
             UNION ALL SELECT $1,'agent',agent::text FROM unnest($3::uuid[]) agent
             """, [thread, people, agents], ct);
-        if (agentParticipant is not null)
+        Guid? postId = null;
+        if (agentParticipant is not null || body.Property("body").ValueKind != JsonValueKind.Undefined)
         {
             var message = body.Property("body").Text("Message", 20000);
-            var post = await AddPostAsync(conn, tx, thread, "agent", identity.Id, identity.Name, message, ct);
-            await QueueRepliesAsync(conn, tx, thread, post, message, body, agentParticipant, ct);
+            postId = await AddPostAsync(conn, tx, thread, agentParticipant is null ? "human" : "agent",
+                identity.Id, identity.Name, message, ct);
+            await QueueRepliesAsync(conn, tx, thread, postId.Value, message, body, agentParticipant, ct);
         }
-        return new { id = thread };
+        return new { id = thread, postId };
+    }
+
+    private static async Task<object> HideAsync(NpgsqlConnection conn, NpgsqlTransaction tx, Guid thread, Identity identity,
+        JsonElement body, CancellationToken ct)
+    {
+        var lastSeen = body.Property("lastSeen").OptionalId("Last message");
+        Require(lastSeen is null || await OneAsync(conn, tx, "SELECT id FROM chat_posts WHERE id=$1 AND thread_id=$2",
+            [lastSeen, thread], ct) is not null, 400, "That message does not belong to this chat.");
+        await ExecuteAsync(conn, tx, """
+            UPDATE chat_members SET hidden_at=GREATEST(hidden_at,COALESCE(
+                (SELECT created_at FROM chat_posts WHERE thread_id=$1 AND id=$3::uuid), '-infinity'::timestamptz))
+            WHERE thread_id=$1 AND kind='human' AND participant=$2
+            """, [thread, identity.Id, lastSeen], ct);
+        return new { ok = true };
     }
 
     private static async Task<object> SendAsync(NpgsqlConnection conn, NpgsqlTransaction tx, Guid thread, Identity identity,
@@ -195,7 +248,8 @@ internal sealed class ChatApi(NpgsqlDataSource database)
         await ExecuteAsync(conn, tx, """
             INSERT INTO conversation_turns(agent_id,runner_id,profile_id,chat_thread_id,chat_post_id,chat_reply_requested)
             SELECT cr.id,cr.runner_id,cr.profile_id,$1,$2,cr.id=ANY($4::uuid[]) FROM agent_chat_routes cr
-            JOIN runners r ON r.id=cr.runner_id AND r.revoked_at IS NULL WHERE cr.id=ANY($3::uuid[])
+            JOIN runners r ON r.id=cr.runner_id AND r.revoked_at IS NULL
+            WHERE cr.id=ANY($3::uuid[]) AND studio_runner_profile_available(r.profiles,cr.profile_id,true)
             """, [thread, post, wake, replies], ct);
     }
 
@@ -208,6 +262,30 @@ internal sealed class ChatApi(NpgsqlDataSource database)
         return Regex.Matches(message, $@"(?<!\S)@({string.Join('|', names)})(?=$|[\s.,!?:;)])",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(250))
             .Select(match => match.Groups[1].Value).ToHashSet(StringComparer.OrdinalIgnoreCase);
+    }
+
+    internal static async Task<Guid> RequestReviewAsync(NpgsqlConnection conn, NpgsqlTransaction tx, Guid company,
+        Guid requester, Guid participant, Guid reviewer, string title, string message, CancellationToken ct, Guid? thread = null) =>
+        (await RequestAgentAsync(conn, tx, company, requester, participant, reviewer, title, message, ct, thread)).Thread;
+
+    internal static async Task<(Guid Thread, Guid Post)> RequestAgentAsync(NpgsqlConnection conn, NpgsqlTransaction tx, Guid company,
+        Guid requester, Guid participant, Guid recipient, string title, string message, CancellationToken ct, Guid? existingThread = null)
+    {
+        var author = await OneAsync(conn, tx, "SELECT name FROM agents WHERE id=$1 AND company_id=$2", [requester, company], ct)
+            ?? throw new ApiError(404, "The requesting agent is unavailable.");
+        var thread = existingThread ?? (await OneAsync(conn, tx, "INSERT INTO chat_threads(company_id,title) VALUES ($1,$2) RETURNING id",
+            [company, title], ct))!.GuidValue("id");
+        await ExecuteAsync(conn, tx, """
+            INSERT INTO chat_members(thread_id,kind,participant)
+            SELECT $1,'agent',member::text FROM unnest($2::uuid[]) member
+            ON CONFLICT DO NOTHING
+            """, [thread, new[] { participant, recipient }.Distinct().ToArray()], ct);
+        var post = await AddPostAsync(conn, tx, thread, "agent", requester.ToString("D"), author.TextValue("name")!, message, ct);
+        await ExecuteAsync(conn, tx, """
+            UPDATE chat_posts SET wake_agents=ARRAY[$2::uuid],reply_agents=ARRAY[$2::uuid] WHERE id=$1
+            """, [post, recipient], ct);
+        await CatchUpAsync(conn, tx, recipient, ct);
+        return (thread, post);
     }
 
     internal static async Task<Guid> AddPostAsync(NpgsqlConnection conn, NpgsqlTransaction tx, Guid thread, string kind,
@@ -228,7 +306,8 @@ internal sealed class ChatApi(NpgsqlDataSource database)
             INSERT INTO conversation_turns(agent_id,runner_id,profile_id,chat_thread_id,chat_post_id,chat_reply_requested)
             SELECT cr.id,cr.runner_id,cr.profile_id,p.thread_id,p.id,cr.id=ANY(p.reply_agents)
             FROM agent_chat_routes cr JOIN chat_posts p ON cr.id=ANY(p.wake_agents)
-            WHERE cr.id=$1
+            JOIN runners r ON r.id=cr.runner_id AND r.revoked_at IS NULL
+            WHERE cr.id=$1 AND studio_runner_profile_available(r.profiles,cr.profile_id,true)
             ORDER BY p.created_at,p.id ON CONFLICT (agent_id,chat_post_id) WHERE chat_post_id IS NOT NULL
             DO UPDATE SET runner_id=EXCLUDED.runner_id,profile_id=EXCLUDED.profile_id
             WHERE conversation_turns.status='queued'
@@ -243,16 +322,6 @@ internal sealed class ChatApi(NpgsqlDataSource database)
             """, [company, agent], ct))!;
         var member = record.GuidValue("participant");
         var identity = new Identity(agent.ToString("D"), record.TextValue("name")!, company);
-        if (action == "chat_directory")
-            return new
-            {
-                people = await ManyAsync(conn, tx, """
-                    SELECT id::text,name FROM activity_people WHERE company_id=$1 AND revoked_at IS NULL
-                    UNION ALL SELECT 'operator','Operator' ORDER BY name
-                    """, [company], ct),
-                agents = await ManyAsync(conn, tx, "SELECT id,name FROM agents WHERE company_id=$1 AND NOT execution_worker ORDER BY name",
-                    [company], ct)
-            };
         if (action == "chat_start") return await CreateAsync(conn, tx, company, identity, body, ct, member);
         if (action == "chat_list")
             return new { threads = await ManyAsync(conn, tx, """

@@ -46,6 +46,13 @@ internal sealed class Organization(NpgsqlDataSource database)
                             assignment.TeamIds, assignment.RoleIds], ct)
                         ?? throw new ApiError(404, "Agent not found.");
                 }
+                else if (method == "PATCH" && parts is ["api", "companies", _, "organization", "roles", var roleId])
+                {
+                    result = await OneAsync(conn, tx, """
+                        UPDATE roles SET worker_eligible=$3 WHERE id=$1 AND company_id=$2 RETURNING *
+                        """, [Id(roleId), company, WorkerEligibility(body, required: true)], ct)
+                        ?? throw new ApiError(404, "Role not found.");
+                }
                 else
                 {
                     if (method != "POST" || parts.Length != 5) throw new ApiError(405, "Unsupported organization action.");
@@ -157,9 +164,17 @@ internal sealed class Organization(NpgsqlDataSource database)
                 "INSERT INTO departments(company_id,parent_id,name) VALUES ($1,$2,$3) RETURNING *", [company, department, name], ct),
             "teams" => await OneAsync(conn, tx,
                 "INSERT INTO teams(company_id,department_id,name) VALUES ($1,$2,$3) RETURNING *", [company, department, name], ct),
-            _ => await OneAsync(conn, tx, "INSERT INTO roles(company_id,department_id,name,description) VALUES ($1,$2,$3,$4) RETURNING *",
-                [company, department, name, body.Property("description").Text("Description", 12000, false)], ct)
+            _ => await OneAsync(conn, tx, "INSERT INTO roles(company_id,department_id,name,description,worker_eligible) VALUES ($1,$2,$3,$4,$5) RETURNING *",
+                [company, department, name, body.Property("description").Text("Description", 12000, false), WorkerEligibility(body)], ct)
         };
+    }
+
+    private static bool? WorkerEligibility(JsonElement body, bool required = false)
+    {
+        var value = body.Property("workerEligible").ValueKind;
+        Require(value is JsonValueKind.True or JsonValueKind.False || !required && value == JsonValueKind.Undefined,
+            400, "Choose whether this role can staff temporary workers.");
+        return value == JsonValueKind.False ? false : null;
     }
 
     private static async Task RequireDepartmentAsync(NpgsqlConnection conn, NpgsqlTransaction tx, Guid company, Guid? department, CancellationToken ct)
@@ -247,7 +262,55 @@ internal sealed class Organization(NpgsqlDataSource database)
     private const string TeamIds = "COALESCE(a.team_ids,array_remove(ARRAY[a.team_id],NULL::uuid))";
     private const string RoleIds = "COALESCE(a.role_ids,array_remove(ARRAY[a.role_id],NULL::uuid))";
 
-    internal sealed record WorkerRole(Guid RoleId, string RoleName, Guid? TeamId, string? TeamName);
+    internal static async Task RequireEligibleInheritedRolesAsync(NpgsqlConnection conn, NpgsqlTransaction tx,
+        Guid agent, CancellationToken ct) =>
+        Require(await OneAsync(conn, tx, $"""
+            SELECT r.id FROM agents a JOIN roles r ON r.id=ANY({RoleIds}) AND r.company_id=a.company_id
+            WHERE a.id=$1 AND r.worker_eligible=false LIMIT 1
+            """, [agent], ct) is null, 409, "Choose an eligible temporary role instead of inheriting a standing-only role.");
+
+    internal sealed record WorkerRole(Guid RoleId, string RoleName, Guid? TeamId, string? TeamName,
+        DepartmentPosition[] DepartmentPath, string Description);
+
+    internal sealed record DepartmentPosition(Guid Id, string Name);
+
+    internal static async Task<object> DirectoryAsync(NpgsqlConnection conn, NpgsqlTransaction tx, Guid company, CancellationToken ct) =>
+        new
+        {
+            people = await ManyAsync(conn, tx, """
+                SELECT id::text,name FROM activity_people WHERE company_id=$1 AND revoked_at IS NULL
+                UNION ALL SELECT 'operator','Operator' ORDER BY name,id
+                """, [company], ct),
+            agents = await StandingAgentsAsync(conn, tx, company, ct)
+        };
+
+    private static Task<List<Dictionary<string, object?>>> StandingAgentsAsync(NpgsqlConnection conn, NpgsqlTransaction tx,
+        Guid company, CancellationToken ct) =>
+        ManyAsync(conn, tx, $"""
+            WITH RECURSIVE paths AS (
+              SELECT id,company_id,jsonb_build_array(jsonb_build_object('id',id,'name',name)) AS path
+              FROM departments WHERE company_id=$1 AND parent_id IS NULL
+              UNION ALL
+              SELECT d.id,d.company_id,p.path || jsonb_build_array(jsonb_build_object('id',d.id,'name',d.name))
+              FROM departments d JOIN paths p ON p.id=d.parent_id AND p.company_id=d.company_id
+            )
+            SELECT a.id,a.name,a.role AS role,manager.name AS reports_to,manager.id AS manager_id,
+              COALESCE(roles.items,'[]'::jsonb) AS roles,COALESCE(teams.items,'[]'::jsonb) AS teams
+            FROM agents a LEFT JOIN agents manager ON manager.id=a.parent_id AND NOT manager.execution_worker
+            CROSS JOIN LATERAL (
+              SELECT jsonb_agg(jsonb_build_object('id',r.id,'name',r.name,'departmentPath',COALESCE(p.path,'[]'::jsonb))
+                ORDER BY x.position) AS items
+              FROM unnest({RoleIds}) WITH ORDINALITY x(id,position) JOIN roles r ON r.id=x.id AND r.company_id=a.company_id
+              LEFT JOIN paths p ON p.id=r.department_id
+            ) roles
+            CROSS JOIN LATERAL (
+              SELECT jsonb_agg(jsonb_build_object('id',t.id,'name',t.name,'departmentPath',COALESCE(p.path,'[]'::jsonb))
+                ORDER BY x.position) AS items
+              FROM unnest({TeamIds}) WITH ORDINALITY x(id,position) JOIN teams t ON t.id=x.id AND t.company_id=a.company_id
+              LEFT JOIN paths p ON p.id=t.department_id
+            ) teams
+            WHERE a.company_id=$1 AND NOT a.execution_worker ORDER BY lower(a.name),a.id
+            """, [company], ct);
 
     internal static async Task<WorkerRole[]> WorkerRolesAsync(NpgsqlConnection conn, NpgsqlTransaction tx, Guid company,
         Guid agent, CancellationToken ct)
@@ -261,19 +324,28 @@ internal sealed class Organization(NpgsqlDataSource database)
               SELECT t.id,d.id,d.parent_id FROM assigned_teams t JOIN departments d ON d.id=t.department_id AND d.company_id=$2
               UNION
               SELECT c.team_id,d.id,d.parent_id FROM chain c JOIN departments d ON d.id=c.parent_id AND d.company_id=$2
+            ), paths AS (
+              SELECT id,jsonb_build_array(jsonb_build_object('Id',id,'Name',name)) AS path
+              FROM departments WHERE company_id=$2 AND parent_id IS NULL
+              UNION ALL
+              SELECT d.id,p.path || jsonb_build_array(jsonb_build_object('Id',d.id,'Name',d.name))
+              FROM departments d JOIN paths p ON p.id=d.parent_id WHERE d.company_id=$2
             ), scopes AS (
-              SELECT id,name FROM assigned_teams
-              UNION ALL SELECT NULL::uuid,NULL::text WHERE NOT EXISTS (SELECT 1 FROM assigned_teams)
+              SELECT id,name,department_id FROM assigned_teams
+              UNION ALL SELECT NULL::uuid,NULL::text,NULL::uuid WHERE NOT EXISTS (SELECT 1 FROM assigned_teams)
             )
-            SELECT r.id AS role_id,r.name AS role_name,s.id AS team_id,s.name AS team_name
-            FROM scopes s CROSS JOIN roles r WHERE r.company_id=$2
+            SELECT r.id AS role_id,r.name AS role_name,s.id AS team_id,s.name AS team_name,
+              COALESCE(p.path,'[]'::jsonb) AS department_path,left(r.description,500) AS description
+            FROM scopes s CROSS JOIN roles r LEFT JOIN paths p ON p.id=r.department_id
+            WHERE r.company_id=$2 AND COALESCE(r.worker_eligible,true)
               AND (r.department_id IS NULL OR EXISTS (
                 SELECT 1 FROM chain c WHERE c.team_id=s.id AND c.id=r.department_id
               ))
             ORDER BY s.name,r.name,r.id
             """, [agent, company], ct);
         return rows.Select(row => new WorkerRole(row.GuidValue("roleId"), row.TextValue("roleName")!,
-            row["teamId"] as Guid?, row.TextValue("teamName"))).ToArray();
+            row["teamId"] as Guid?, row.TextValue("teamName"),
+            row.JsonValue("departmentPath").Deserialize<DepartmentPosition[]>()!, row.TextValue("description")!)).ToArray();
     }
 
     private const string DepartmentChain = $"""
@@ -293,7 +365,7 @@ internal sealed class Organization(NpgsqlDataSource database)
         NpgsqlConnection conn, NpgsqlTransaction? tx, Guid agent, CancellationToken ct) =>
         OneAsync(conn, tx, $"""
             {DepartmentChain}
-            SELECT a.id,a.company_id,a.name,COALESCE(roles.names,a.role) AS role,a.parent_id,a.execution_worker,a.role_id,a.team_id,
+            SELECT a.id,a.company_id,a.name,COALESCE(roles.names,a.role) AS role,a.parent_id,a.execution_worker,a.role_id,a.team_id,a.model_preferences,
                 {TeamIds} AS team_ids,{RoleIds} AS role_ids,teams.memberships AS teams,roles.memberships AS roles,
                 r.department_id AS role_department_id, t.name AS team_name,
                 (SELECT COALESCE(jsonb_agg(jsonb_build_object('id',id,'name',name) ORDER BY depth DESC,id),'[]'::jsonb)

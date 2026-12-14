@@ -135,6 +135,8 @@ CREATE TABLE IF NOT EXISTS sync_receipts (
 
 ALTER TABLE sync_identity ADD COLUMN IF NOT EXISTS cluster_id uuid;
 
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS account_profile_id text;
+ALTER TABLE agents ADD COLUMN IF NOT EXISTS model_preferences jsonb NOT NULL DEFAULT '{}'::jsonb;
 ALTER TABLE agents ADD COLUMN IF NOT EXISTS execution_worker boolean NOT NULL DEFAULT false;
 ALTER TABLE agents ADD COLUMN IF NOT EXISTS execution_work_id uuid;
 CREATE UNIQUE INDEX IF NOT EXISTS one_execution_worker_per_assignment ON agents(parent_id, execution_work_id)
@@ -176,6 +178,18 @@ CREATE TABLE IF NOT EXISTS conversation_turns (
   created_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS conversation_runner ON conversation_turns(runner_id,created_at) WHERE status='queued';
+
+CREATE OR REPLACE FUNCTION studio_runner_profile_available(profiles jsonb, wanted text, conversation boolean)
+RETURNS boolean LANGUAGE sql IMMUTABLE AS $$
+    SELECT EXISTS (
+        SELECT 1 FROM jsonb_array_elements(profiles) profile
+        WHERE profile->>'id'=wanted AND (profile->>'harness'='demo' OR (
+            profile->>'harness'='routing' AND (
+                NOT conversation OR profile->'supportsConversation'='true'::jsonb
+            )
+        ))
+    )
+$$;
 
 CREATE OR REPLACE FUNCTION studio_notify_work() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE scope_id uuid;
@@ -371,6 +385,16 @@ CREATE TABLE IF NOT EXISTS chat_posts (
   created_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
 CREATE INDEX IF NOT EXISTS chat_post_history ON chat_posts(thread_id,created_at DESC,id DESC);
+ALTER TABLE chat_members ADD COLUMN IF NOT EXISTS hidden_at timestamptz;
+CREATE TABLE IF NOT EXISTS chat_operations (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  company_id uuid NOT NULL REFERENCES companies,
+  actor text NOT NULL,
+  operation_id uuid NOT NULL,
+  fingerprint text NOT NULL,
+  result jsonb NOT NULL,
+  UNIQUE(company_id,actor,operation_id)
+);
 ALTER TABLE chat_posts ADD COLUMN IF NOT EXISTS wake_agents uuid[] NOT NULL DEFAULT '{}';
 ALTER TABLE chat_posts ADD COLUMN IF NOT EXISTS reply_agents uuid[] NOT NULL DEFAULT '{}';
 
@@ -407,3 +431,22 @@ CREATE UNIQUE INDEX IF NOT EXISTS conversation_tool_completion ON conversation_t
 DROP INDEX IF EXISTS conversation_active_direct_agent;
 CREATE UNIQUE INDEX IF NOT EXISTS conversation_active_direct_request ON conversation_turns(agent_id)
   WHERE status IN ('queued','running') AND chat_thread_id IS NULL AND tool_job_id IS NULL;
+
+CREATE TABLE IF NOT EXISTS pull_request_watches (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  agent_id uuid NOT NULL REFERENCES agents,
+  scope_id uuid NOT NULL,
+  origin_turn_id uuid NOT NULL REFERENCES conversation_turns,
+  repository text NOT NULL,
+  number integer NOT NULL CHECK (number > 0),
+  interval_seconds integer NOT NULL CHECK (interval_seconds BETWEEN 30 AND 3600),
+  active boolean NOT NULL,
+  next_at timestamptz NOT NULL,
+  snapshot jsonb NOT NULL,
+  UNIQUE(agent_id,scope_id,repository,number)
+);
+CREATE INDEX IF NOT EXISTS pull_request_watch_due ON pull_request_watches(next_at) WHERE active;
+
+ALTER TABLE chat_posts ADD COLUMN IF NOT EXISTS work_delegation jsonb;
+
+ALTER TABLE roles ADD COLUMN IF NOT EXISTS worker_eligible boolean;

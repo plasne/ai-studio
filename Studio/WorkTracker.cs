@@ -21,6 +21,7 @@ internal interface IWorkTracker
     Task<TrackedIssuePage> ListIssuesAsync(string repository, TrackedIssueFilter filter, string? after, int pageSize, CancellationToken ct);
     Task<TrackedIssue> ReadIssueAsync(string repository, int number, CancellationToken ct);
     Task<TrackedIssue> ReadIssueAsync(string url, CancellationToken ct);
+    Task<object> ReadRepositorySourceAsync(string repository, RepositorySourceRequest request, CancellationToken ct);
     Task<object> CreateIssueAsync(string repository, JsonElement fields, CancellationToken ct);
     Task<object> UpdateIssueAsync(string repository, int number, JsonElement changes, CancellationToken ct);
 }
@@ -53,12 +54,16 @@ internal sealed partial class GitHubWorkTracker : IWorkTracker
         if (!Directory.Exists(checkout)) return null;
         try
         {
-            var origin = await GitContextProcess.TextAsync(checkout!, ["config", "--local", "--get", "remote.origin.url"], ct,
-                allowNotFound: true);
-            var match = OriginPattern().Match(origin);
-            if (!match.Success) return null;
-            var name = match.Groups[1].Value;
-            return RepositoryName(name.EndsWith(".git", StringComparison.OrdinalIgnoreCase) ? name[..^4] : name);
+            foreach (var remote in new[] { "origin", "upstream" })
+            {
+                var url = await GitContextProcess.TextAsync(checkout!, ["config", "--local", "--get", $"remote.{remote}.url"], ct,
+                    allowNotFound: true);
+                var match = OriginPattern().Match(url);
+                if (!match.Success) continue;
+                var name = match.Groups[1].Value;
+                return RepositoryName(name.EndsWith(".git", StringComparison.OrdinalIgnoreCase) ? name[..^4] : name);
+            }
+            return null;
         }
         catch (ApiError)
         {
@@ -117,6 +122,9 @@ internal sealed partial class GitHubWorkTracker : IWorkTracker
         Require(IssueUrl().IsMatch(url), 400, "Invalid GitHub issue reference.");
         using var payload = await ReadJsonAsync(["issue", "view", url, "--json", "id,url,title,body,state,labels,assignees"], ct);
         var issue = payload.RootElement;
+        var pullUrl = url.TrimEnd('/').Replace("/issues/", "/pull/", StringComparison.OrdinalIgnoreCase);
+        if (string.Equals(issue.Property("url").Optional()?.TrimEnd('/'), pullUrl, StringComparison.OrdinalIgnoreCase))
+            throw new ApiError(400, $"That number identifies a pull request. Use pr_read for {pullUrl}.");
         return new TrackedIssue(issue.Property("id").Text("Issue ID", 255), CanonicalUrl(issue),
             issue.Property("title").GetString()!, issue.Property("body").GetString() ?? "",
             issue.Property("state").Choice("Issue state", "OPEN", "CLOSED").ToLowerInvariant(),
@@ -193,7 +201,7 @@ internal sealed partial class GitHubWorkTracker : IWorkTracker
 
         using var process = new Process { StartInfo = start };
         try { process.Start(); }
-        catch (Win32Exception) { throw new ApiError(503, "Install GitHub CLI and sign in on the AI Studio leader to load issues."); }
+        catch (Win32Exception) { throw new ApiError(503, "Install GitHub CLI and sign in on the AI Studio leader to access GitHub."); }
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(7));
         using var kill = timeout.Token.Register(() => GitWorkspace.StopProcess(process));
@@ -208,7 +216,7 @@ internal sealed partial class GitHubWorkTracker : IWorkTracker
             }
             await process.WaitForExitAsync(timeout.Token);
             if (process.ExitCode != 0)
-                throw new ApiError(502, "Could not load GitHub issues. Check the repository and GitHub CLI access on the AI Studio leader.");
+                throw new ApiError(502, "The GitHub request failed. Check the repository and GitHub CLI access on the AI Studio leader.");
             return JsonDocument.Parse(await output);
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
@@ -217,7 +225,7 @@ internal sealed partial class GitHubWorkTracker : IWorkTracker
         }
         catch (JsonException)
         {
-            throw new ApiError(502, "GitHub returned an unreadable issue.");
+            throw new ApiError(502, "GitHub returned an unreadable response.");
         }
         finally
         {

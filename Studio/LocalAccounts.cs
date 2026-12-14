@@ -1,3 +1,4 @@
+using AiStudio.Relay;
 using System.Diagnostics;
 using System.Net;
 using System.Text.Json;
@@ -72,10 +73,16 @@ internal sealed partial class LocalAccounts(string? profilePath)
                 }
                 finally { checks.Release(); }
             }
-            return new { id, harness, account = (string?)profile["account"] ?? id, status = credentialOverride ? "managed" : status ?? "unverified" };
+            var sandboxMode = harness == "codex" ? (string?)profile["sandboxMode"] ?? ProviderProfile.WorkspaceSandbox : null;
+            return new { id, harness, account = (string?)profile["account"] ?? id,
+                status = credentialOverride ? "managed" : status ?? "unverified", sandboxMode };
         }));
         return new { profiles = items.Where(item => item is not null) };
     }
+
+    public object RoutingProfiles() => new { profiles = Read(_profilePath)["routingProfiles"] as JsonArray ?? new JsonArray() };
+
+    public object SaveRoutingProfile(string id, JsonElement body) => ProfileEditor.SaveRoutingProfile(_profilePath, id, body);
 
     private static bool HasCredentialOverride(JsonNode profile) =>
         profile["envFrom"] is not null || profile["copyEnv"] is not null ||
@@ -123,9 +130,16 @@ internal sealed partial class LocalAccounts(string? profilePath)
         }
     }
 
-    public object Rename(string id, JsonElement body)
+    public object UpdateProfile(string id, JsonElement body)
     {
-        RenameAccount(_profilePath, id, body.Property("account").Text("Account name", 140));
+        var name = body.Property("account");
+        var mode = body.Property("sandboxMode");
+        Require(name.ValueKind != JsonValueKind.Undefined || mode.ValueKind != JsonValueKind.Undefined,
+            400, "Choose a profile setting to update.");
+        var account = name.ValueKind == JsonValueKind.Undefined ? null : name.Text("Account name", 140);
+        var sandboxMode = mode.ValueKind == JsonValueKind.Undefined ? null
+            : mode.Choice("Sandbox mode", ProviderProfile.WorkspaceSandbox, ProviderProfile.FullAccess);
+        UpdateAccount(_profilePath, id, account, sandboxMode);
         return new { ok = true };
     }
 

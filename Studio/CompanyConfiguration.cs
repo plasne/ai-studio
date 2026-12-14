@@ -16,7 +16,7 @@ internal static class CompanyConfiguration
     [
         ("departments", "SELECT id,parent_id,name FROM departments WHERE company_id=$1"),
         ("teams", "SELECT id,department_id,name FROM teams WHERE company_id=$1"),
-        ("roles", "SELECT id,department_id,name,description FROM roles WHERE company_id=$1"),
+        ("roles", "SELECT id,department_id,name,description,worker_eligible FROM roles WHERE company_id=$1"),
         ("agents", """
             SELECT a.id,a.name,a.role,a.responsibilities,a.team_id,a.role_id,a.team_ids,a.role_ids,
               CASE WHEN p.execution_worker THEN p.parent_id ELSE a.parent_id END AS parent_id
@@ -45,6 +45,7 @@ internal static class CompanyConfiguration
     private static string DefinitionRow(string section) => section switch
     {
         "repositories" => "jsonb_strip_nulls(to_jsonb(v))",
+        "roles" => "(to_jsonb(v)-'worker_eligible') || jsonb_strip_nulls(jsonb_build_object('worker_eligible',v.worker_eligible))",
         "agents" => """
             (to_jsonb(v) - 'team_ids' - 'role_ids') ||
             jsonb_strip_nulls(jsonb_build_object('team_ids',v.team_ids,'role_ids',v.role_ids))

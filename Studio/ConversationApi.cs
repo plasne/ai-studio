@@ -30,8 +30,8 @@ internal static class ConversationApi
             SELECT profiles FROM runners WHERE id=$1 AND company_id=$2 AND revoked_at IS NULL FOR UPDATE
             """, [runnerId, company], ct);
         Require(runner is not null && runner.JsonValue("profiles").EnumerateArray().Any(p =>
-            p.Property("id").Optional() == profileId && ConversationHarness.Supports(p.Property("harness").Optional())),
-            400, "Choose a registered Codex, Claude Code, or Local demo conversation profile.");
+            p.Property("id").Optional() == profileId && ModelRouting.SupportsConversation(p)),
+            400, "Choose a runner profile that supports conversations.");
         await ExecuteAsync(conn, tx, """
             INSERT INTO agent_chat_routes(id,runner_id,profile_id) VALUES ($1,$2,$3)
             ON CONFLICT(id) DO UPDATE SET runner_id=EXCLUDED.runner_id,profile_id=EXCLUDED.profile_id
@@ -40,7 +40,7 @@ internal static class ConversationApi
         await ChatApi.CatchUpAsync(conn, tx, agent, ct);
         await ExecuteAsync(conn, tx, """
             UPDATE conversation_turns SET runner_id=$2,profile_id=$3
-            WHERE agent_id=$1 AND tool_job_id IS NOT NULL AND status='queued'
+            WHERE agent_id=$1 AND status='queued'
             """, [agent, runnerId, profileId], ct);
         await ConversationJobs.QueueResultsAsync(conn, tx, agent, ct);
         await tx.CommitAsync(ct);
@@ -52,7 +52,7 @@ internal static class ConversationApi
             INSERT INTO conversation_turns(agent_id,runner_id,profile_id)
             SELECT c.id,c.runner_id,c.profile_id FROM agent_chat_routes c
             JOIN runners r ON r.id=c.runner_id AND r.revoked_at IS NULL
-            WHERE c.id=$1 AND EXISTS (
+            WHERE c.id=$1 AND studio_runner_profile_available(r.profiles,c.profile_id,true) AND EXISTS (
               SELECT 1 FROM messages WHERE company_id=$2 AND to_type='agent' AND to_id=$3 AND delivered_at IS NULL
             )
             ON CONFLICT DO NOTHING
@@ -77,7 +77,7 @@ internal static class ConversationApi
         {
             var group = (await OneAsync(conn, tx, """
                 UPDATE conversation_turns SET status='running',lease_token=gen_random_uuid(),lease_until=now()+interval '45 seconds'
-                WHERE id=$1 RETURNING id,lease_token,profile_id
+                WHERE id=$1 RETURNING id,lease_token,profile_id,runner_id
                 """, [next["id"]], ct))!;
             group["agent"] = agent;
             group["replyRequested"] = next["chatReplyRequested"] is true;
@@ -107,7 +107,7 @@ internal static class ConversationApi
             """, [agent["companyId"], threadAddress], ct);
         var turn = (await OneAsync(conn, tx, """
             UPDATE conversation_turns SET status='running',lease_token=gen_random_uuid(),lease_until=now()+interval '45 seconds',
-              message_ids=$2 WHERE id=$1 RETURNING id,lease_token,profile_id
+              message_ids=$2 WHERE id=$1 RETURNING id,lease_token,profile_id,runner_id
             """, [next["id"], inbox.Select(row => row.GuidValue("id")).ToArray()], ct))!;
         var scope = new ContextScope(agent.GuidValue("companyId"), agent.GuidValue("id"), false);
         var visible = await context.SearchAsync(scope, null, ct);
@@ -128,7 +128,7 @@ internal static class ConversationApi
             """, [job], ct))!;
         var claimed = (await OneAsync(conn, tx, """
             UPDATE conversation_turns SET status='running',lease_token=gen_random_uuid(),lease_until=now()+interval '45 seconds',tool_attempts=tool_attempts+1
-            WHERE id=$1 RETURNING id,lease_token,profile_id
+            WHERE id=$1 RETURNING id,lease_token,profile_id,runner_id
             """, [next["id"]], ct))!;
         var scope = new ContextScope(agent.GuidValue("companyId"), agent.GuidValue("id"), false);
         claimed["agent"] = agent;
