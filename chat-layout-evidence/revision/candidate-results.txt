@@ -1,0 +1,73 @@
+Browser: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/156.0.0.0 Safari/537.36
+Wide tab stops [ 'chat-member-summary', 'chat-timeline', 'chat-draft', 'chat-send' ]
+PASS tab-order-wide
+Poll metadata scroll before/after {
+  y: 380,
+  bottom: 1128,
+  visible: 'https://example.invalid/long-identifierlong-i',
+  offset: -234,
+  active: 'chat-draft'
+} {
+  y: 380,
+  bottom: 1128,
+  visible: 'https://example.invalid/long-identifierlong-i',
+  offset: -234,
+  active: 'chat-draft'
+}
+PASS poll-preserves-draft-focus-selection-and-scroll-on-metadata-change
+Incoming poll scroll before/after {
+  y: 380,
+  bottom: 1128,
+  visible: 'https://example.invalid/long-identifierlong-i',
+  offset: -234,
+  active: 'chat-timeline'
+} {
+  y: 380,
+  bottom: 1457,
+  visible: 'https://example.invalid/long-identifierlong-i',
+  offset: -234,
+  active: 'chat-timeline'
+}
+PASS poll-keeps-reader-anchor-when-a-message-arrives
+Bottom poll: {
+  y: 1902,
+  bottom: 0,
+  visible: 'Fixture entry 22 — wrapping text wrapping tex',
+  offset: -14,
+  active: 'chat-timeline'
+}
+PASS poll-follows-bottom-when-already-following
+PASS poll-keeps-open-participant-disclosure
+Chrome tabs zoom 2 unzoomed { width: 1280, height: 813, dpr: 1 } zoomed { width: 640, height: 406, dpr: 2, docWidth: 640, timeline: 32.5 }
+Zoomed short draft {
+  timelineHeight: 33,
+  composerHeight: 108,
+  composerScrollHeight: 108,
+  sendTop: 336.5,
+  sendBottom: 380.5,
+  bottomHit: 'chat-send'
+}
+Zoomed 11-line draft {
+  timelineHeight: 24,
+  composerHeight: 117,
+  composerScrollHeight: 117,
+  composerBottom: 389.5,
+  bottomHit: 'chat-send',
+  draftHeight: 51,
+  draftScrollHeight: 280,
+  sendTop: 336.5,
+  sendBottom: 380.5,
+  sendCenter: [ 574.50390625, 358.5 ],
+  centerHit: 'chat-send'
+}
+PASS actual-200-percent-browser-zoom
+After hard reload { detailVisible: false, active: 'BODY' }
+After reopening {
+  y: 2651.5,
+  bottom: -0.5,
+  visible: 'Zoom line 1\nZoom line 2\nZoom line 3\nZoom line',
+  offset: -240.5,
+  active: 'chat-detail-heading'
+} { draft: '' }
+PASS hard-reload-record
+Observed failures: 0

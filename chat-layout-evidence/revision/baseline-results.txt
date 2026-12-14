@@ -1,0 +1,77 @@
+Browser: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/156.0.0.0 Safari/537.36
+Wide tab stops [ 'chat-member-summary', 'chat-timeline', 'chat-draft', 'chat-send' ]
+PASS tab-order-wide
+Poll metadata scroll before/after {
+  y: 380,
+  bottom: 1128,
+  visible: 'https://example.invalid/long-identifierlong-i',
+  offset: -234,
+  active: 'chat-draft'
+} {
+  y: 380,
+  bottom: 1128,
+  visible: 'https://example.invalid/long-identifierlong-i',
+  offset: -234,
+  active: 'chat-draft'
+}
+PASS poll-preserves-draft-focus-selection-and-scroll-on-metadata-change
+Incoming poll scroll before/after {
+  y: 380,
+  bottom: 1128,
+  visible: 'https://example.invalid/long-identifierlong-i',
+  offset: -234,
+  active: 'chat-timeline'
+} {
+  y: 709,
+  bottom: 1128,
+  visible: 'Fixture entry 5 — wrapping text wrapping text',
+  offset: -22,
+  active: 'chat-timeline'
+}
+FAIL poll-keeps-reader-anchor-when-a-message-arrives Expected values to be strictly equal:
++ actual - expected
+
++ 'Fixture entry 5 — wrapping text wrapping text'
+- 'https://example.invalid/long-identifierlong-i'
+
+Bottom poll: {
+  y: 1902,
+  bottom: 0,
+  visible: 'Fixture entry 22 — wrapping text wrapping tex',
+  offset: -14,
+  active: 'chat-timeline'
+}
+PASS poll-follows-bottom-when-already-following
+PASS poll-keeps-open-participant-disclosure
+Chrome tabs zoom 2 unzoomed { width: 1280, height: 813, dpr: 1 } zoomed { width: 640, height: 406, dpr: 2, docWidth: 640, timeline: 24 }
+Zoomed short draft {
+  timelineHeight: 24,
+  composerHeight: 120,
+  composerScrollHeight: 120,
+  sendTop: 438,
+  sendBottom: 482,
+  bottomHit: undefined
+}
+Zoomed 11-line draft {
+  timelineHeight: 24,
+  composerHeight: 165,
+  composerScrollHeight: 198,
+  composerBottom: 517.296875,
+  draftHeight: 120,
+  draftScrollHeight: 280,
+  sendTop: 493.4453125,
+  sendBottom: 537.4453125,
+  sendCenter: [ 570.50390625, 515.4453125 ],
+  centerHit: undefined
+}
+FAIL actual-200-percent-browser-zoom {"timelineHeight":24,"composerHeight":165,"composerScrollHeight":198,"composerBottom":517.296875,"draftHeight":120,"draftScrollHeight":280,"sendTop":493.4453125,"sendBottom":537.4453125,"sendCenter":[570.50390625,515.4453125]}
+After hard reload { detailVisible: false, active: 'BODY' }
+After reopening {
+  y: 2387,
+  bottom: 0,
+  visible: 'Incoming at bottom',
+  offset: -37,
+  active: 'chat-detail-heading'
+} { draft: '' }
+PASS hard-reload-record
+Observed failures: 2
