@@ -1,5 +1,6 @@
 const assert = require('node:assert/strict');
 const { execFileSync, spawn } = require('node:child_process');
+const { once } = require('node:events');
 const { mkdtemp, rm, writeFile } = require('node:fs/promises');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
@@ -193,7 +194,11 @@ async function api(path, body, token = admin) {
     console.log('PASS: Chromium at 1280px and 390px verifies chooser, failed upload and retry, reload, paste, drop, remove, image-only and explicit text-only delivery.');
     if (process.env.STUDIO_TEST_LIVE_CODEX === '1') console.log('PASS: browser selection reached live Codex through Studio’s leased download.');
   } finally {
-    relay?.kill();
+    if (relay?.exitCode === null) {
+      const stopped = once(relay, 'exit');
+      relay.kill();
+      await stopped;
+    }
     await browser.close();
     await rm(repo, { recursive: true, force: true });
   }

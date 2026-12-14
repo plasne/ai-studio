@@ -29,6 +29,7 @@ if (chatsOnly)
 {
     await FirstMessageScenario.RunAsync(first);
     await ChatImageDeliveryScenario.RunAsync(first);
+    await ChatScenario.RunAsync(first, verifyBackgroundTools: true);
     if (Environment.GetEnvironmentVariable("STUDIO_TEST_IMAGE_BROWSER") == "1")
     {
         var browser = new ProcessStartInfo("node", [Path.Combine(projectRoot, "tests", "chat-images.cjs")])
@@ -41,7 +42,6 @@ if (chatsOnly)
         Check(process.ExitCode == 0, "Chat image browser verification failed.");
     }
 
-    await ChatScenario.RunAsync(first, verifyBackgroundTools: true);
     return;
 }
 if (activitiesOnly)
