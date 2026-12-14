@@ -1514,6 +1514,8 @@ function openFirstChat(id) {
   const chat = state.chats;
   if (chat.firstMessage) {
     chat.pane = 'detail';
+    chat.focusHeading = false;
+    chat.focusComposer = null;
     chat.firstMessage.open(id);
   }
 }

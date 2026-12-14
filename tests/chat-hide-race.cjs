@@ -91,7 +91,7 @@ async function verifyHide(repo, browser) {
       for (const page of [actor, other]) {
         await post(page, original).waitFor();
         await post(page, newer).waitFor();
-        assert.equal(await row(page).getAttribute('aria-pressed'), 'true');
+        assert.equal(await row(page).getAttribute('aria-current'), 'true');
       }
       assert.equal(await draft.inputValue(), exactDraft, `${width}px: exact draft after hide and refresh`);
       assert.ok(await editorRequest.isChecked(), `${width}px: requested agent after hide and refresh`);
