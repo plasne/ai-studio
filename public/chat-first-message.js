@@ -6,8 +6,8 @@ const escapePattern = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const blank = () => ({ id: crypto.randomUUID(), people: [], agents: [], asks: [], title: '', body: '', mentions: {} });
 
 export class FirstMessage {
-  constructor({ scope, imageScope, request, navigate, escape, render }) {
-    Object.assign(this, { key: `ai-studio-chat-first:${scope}`, request, navigate, escape, render, imageScope });
+  constructor({ scope, imageScope, request, navigate, back, escape, render, sizeDraft }) {
+    Object.assign(this, { key: `ai-studio-chat-first:${scope}`, request, navigate, back, escape, render, sizeDraft, imageScope });
     this.drafts = [];
     this.sending = new Set();
     try {
@@ -93,7 +93,10 @@ export class FirstMessage {
     this.list = list;
     if (!root || !this.form) return;
     this.directory = directory;
-    if (this.form.parentNode !== root) root.append(this.form);
+    if (this.form.parentNode !== root) {
+      root.append(this.form);
+      this.sizeDraft(this.form.elements.body);
+    }
     if (changed || !this.populated) {
       this.update();
       this.populated = true;
@@ -111,7 +114,7 @@ export class FirstMessage {
         <label class="field"><span>Find people and agents</span><input name="query" type="search" autocomplete="off"></label>
         <div data-first="picker"></div>
         <label class="field"><span>Chat name (optional)</span><input name="title" maxlength="160" value="${this.escape(draft.title)}"></label>
-        <label class="field"><span>Message</span><textarea name="body" rows="3" maxlength="20000" placeholder="Write a message or @mention someone">${this.escape(draft.body)}</textarea></label>
+        <label class="field"><span>Message</span><textarea data-chat-draft name="body" rows="1" maxlength="20000" placeholder="Write a message or @mention someone">${this.escape(draft.body)}</textarea></label>
         <div data-first="mentions"></div>
         <div data-first="asks"></div>
       </fieldset>
@@ -154,10 +157,6 @@ export class FirstMessage {
       }
       if (event.key === 'Escape') { event.preventDefault(); this.form.elements.query.focus(); }
       if (event.key === 'Enter' && !event.repeat) { event.preventDefault(); event.target.click(); }
-    } else if (event.target.name === 'body' && event.key === 'Enter' && !event.defaultPrevented &&
-        !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey && !event.isComposing && event.keyCode !== 229) {
-      event.preventDefault();
-      if (!event.repeat) this.form.requestSubmit();
     }
   }
 
@@ -166,6 +165,7 @@ export class FirstMessage {
       this.update();
     } else if (['title', 'body'].includes(control.name)) {
       this.active[control.name] = control.value;
+      if (control.name === 'body') this.sizeDraft(control);
       this.edited();
     }
   }
@@ -186,6 +186,7 @@ export class FirstMessage {
       draft.body = prefix + draft.body.slice(index + name.length + 1);
       draft.mentions = { ...draft.mentions, [member.name]: member.id };
       this.form.elements.body.value = draft.body;
+      this.sizeDraft(this.form.elements.body);
       this.form.elements.body.focus();
       this.form.elements.body.setSelectionRange(prefix.length, prefix.length);
     } else if (control.dataset.mention) {
@@ -201,11 +202,7 @@ export class FirstMessage {
       case 'back':
       case 'discard':
         if (control.dataset.command === 'discard') this.discard(draft);
-        this.close();
-        this.render();
-        const resume = this.origin && [...document.querySelectorAll('[data-action=chat-resume-first]')]
-          .find(button => button.dataset.value === this.origin);
-        (resume || document.querySelector('[data-action=chat-new]'))?.focus();
+        this.back(this.origin);
         break;
       case 'remove': {
         const { group, value } = control.dataset;
@@ -220,6 +217,7 @@ export class FirstMessage {
         draft.body = draft.body.slice(0, index) + draft.body.slice(index + 1);
         const input = this.form.elements.body;
         input.value = draft.body;
+        this.sizeDraft(input);
         input.focus();
         input.setSelectionRange(index, index);
         this.edited();

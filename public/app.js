@@ -265,12 +265,12 @@ function render() {
     const openRevisions = $('#chat-saved-revisions')?.open;
     const chatFocusId = focused?.closest('.chat-layout') ? focused.id : '';
     content.innerHTML = markup;
-    sizeChatLayout();
     const firstMessageRoot = $('#chat-first-message');
     if (firstMessageRoot) {
       state.chats.firstMessage.mount(firstMessageRoot, state.chats.list);
       if (firstMessageFocused && focused.isConnected) focused.focus({ preventScroll: true });
     }
+    sizeChatLayout();
     if (issueResetStatus.textContent && !content.querySelector('#issue-filters')) issueResetStatus.textContent = '';
     if (chatFocused) {
       const draft = $('#chat-draft');
@@ -1222,16 +1222,20 @@ function hideChat(id) {
   cancel.focus();
 }
 
-function showChatHistory() {
+function showChatHistory(resumeId) {
   const chat = state.chats;
   saveChatReadingPosition($('.chat-timeline'));
   chat.firstMessage?.close();
   chat.pane = 'history';
   chat.focusHeading = false;
+  chat.focusComposer = null;
   render();
   const row = [...content.querySelectorAll('.chat-list-item')].find(item => item.dataset.value === chat.selected);
-  (row ?? content.querySelector('[data-action="chat-new"]'))?.focus({ preventScroll: true });
-  if (row) {
+  const resume = [...content.querySelectorAll('[data-action="chat-resume-first"]')]
+    .find(button => button.dataset.value === resumeId);
+  const target = resume ?? (resumeId === undefined ? row : null) ?? content.querySelector('[data-action="chat-new"]');
+  target?.focus({ preventScroll: target !== resume });
+  if (target === row && row) {
     const rail = row.closest('.chat-history-scroll');
     const item = row.getBoundingClientRect();
     const bounds = rail.getBoundingClientRect();
@@ -1310,7 +1314,7 @@ function sizeChatLayout() {
   const offset = viewport?.scale === 1 && height < window.innerHeight ? -viewport.offsetTop : window.scrollY;
   layout.style.setProperty('--chat-viewport', `${height}px`);
   layout.style.setProperty('--chat-top', `${Math.max(0, layout.getBoundingClientRect().top + offset)}px`);
-  const draft = layout.querySelector('#chat-draft');
+  const draft = layout.querySelector('[data-chat-draft]');
   if (draft) sizeChatDraft(draft);
 }
 
@@ -1417,7 +1421,7 @@ function renderInbox() {
       ${actions.trim() ? `<div class="actions chat-history-actions">${actions}</div>` : ''}
     </aside>
     <section class="chat-detail" aria-label="Conversation">
-      ${chat.selected ? `<div class="chat-back">${button('‹ Chats', 'chat-back')}</div>` : ''}
+      ${chat.selected && !firstMessage?.active ? `<div class="chat-back">${button('‹ Chats', 'chat-back')}</div>` : ''}
       ${details}
     </section>
   </section>`;
@@ -1456,7 +1460,7 @@ function renderChatThread(chat, list, thread) {
     ${renderChatReplies(chat)}
     </div>
     <form id="chat-composer" class="chat-composer" aria-label="Compose a message">
-      <textarea id="chat-draft" name="body" rows="1" maxlength="20000" aria-label="Message" placeholder="Write a message or @mention someone">\n${escape(draft.body)}</textarea>
+      <textarea id="chat-draft" data-chat-draft name="body" rows="1" maxlength="20000" aria-label="Message" placeholder="Write a message or @mention someone">\n${escape(draft.body)}</textarea>
       <div id="chat-mentions">${chatMentionChoices(chat)}</div>
       <div id="chat-image-composer"></div><div id="chat-image-review" aria-live="polite"></div>
       <p id="chat-draft-storage" class="subtext" role="status"${chatDraftStorageFailed(key) ? '' : ' hidden'}>Draft only available in this tab.</p>
@@ -1522,7 +1526,9 @@ function setupFirstMessage(chat, list) {
     scope: `${state.view === 'chat' ? state.chatGuest.company : state.companyId}:${list.id}`,
     request,
     escape,
+    back: resumeId => showChatHistory(resumeId ?? ''),
     render,
+    sizeDraft: sizeChatDraft,
     navigate: (id, active) => {
       if (state.chats !== chat || state.view !== view) return;
       if (active) selectChat(id, true);
@@ -3177,7 +3183,7 @@ const actions = {
   },
   'chat-add-person': chatPersonForm,
   'chat-select': selectChat,
-  'chat-back': showChatHistory,
+  'chat-back': () => showChatHistory(),
   'chat-refresh': refreshChats,
   'chat-retry-list': async () => {
     await refreshChatList(state.chats, chatRequester());
@@ -3436,7 +3442,7 @@ document.addEventListener('click', async (event) => {
 });
 
 document.addEventListener('keydown', (event) => {
-  if (event.key === 'Enter' && event.target.id === 'chat-draft') {
+  if (event.key === 'Enter' && event.target.matches('[data-chat-draft]')) {
     // IME confirmation can arrive after compositionend with isComposing already false.
     if (event.defaultPrevented || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey ||
         event.isComposing || event.keyCode === 229) return;

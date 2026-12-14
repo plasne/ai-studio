@@ -122,7 +122,7 @@ h3 {font-size:15px; font-weight:680}
 .chat-delivery-error {color:var(--danger); background:#fff0e9; padding:8px; border-radius:8px}
 .chat-activity {padding:8px; border-radius:8px; background:#eaf5ef; overflow-wrap:anywhere}
 .chat-composer {flex:none; display:grid; gap:8px; margin:8px 16px 16px; padding:12px; border:1px solid var(--chat-border); border-radius:12px; max-height:60%; overflow:auto}
-.chat-composer textarea {display:block; width:100%; min-height:44px; max-height:min(calc(8 * 24px + 18px),calc(.3 * var(--chat-viewport,100dvh))); overflow-y:auto; border:1px solid var(--chat-border); border-radius:8px; padding:8px; resize:none; font:inherit}
+[data-chat-draft] {display:block; width:100%; min-height:44px; max-height:min(calc(8 * 24px + 18px),calc(.3 * var(--chat-viewport,100dvh))); overflow-y:auto; border:1px solid var(--chat-border); border-radius:8px; padding:8px; resize:none; font:inherit}
 .chat-mentions:empty,#chat-mentions:empty {display:none}
 .chat-send-actions {align-items:end}
 .chat-send-actions>button {margin-inline-start:auto}
@@ -391,7 +391,7 @@ button.org-disclosure:hover {background:var(--paper)}
 .chat-first-message .assignment-picker {min-width:0; margin:8px 0}
 .chat-first-message .assignment-options {max-height:12rem; overflow:auto}
 .chat-first-message .chat-first-fields :is(input,textarea,select) {max-width:100%}
-.chat-first-message textarea {resize:vertical}
+#chat-first-message {min-height:0; overflow:auto; overscroll-behavior:contain}
 
 .chat-images {display:flex; flex-wrap:wrap; align-items:center; gap:8px}
 .chat-image-picker {position:relative; overflow:hidden; cursor:pointer}
