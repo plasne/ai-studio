@@ -88,6 +88,7 @@ h3 {font-size:15px; font-weight:680}
 .chat-history-heading,.chat-heading {padding:16px; border-bottom:1px solid var(--line)}
 .chat-history-heading {display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap}
 .chat-history-heading h1,.chat-heading h2 {font-size:20px; line-height:24px; letter-spacing:-.02em; overflow-wrap:anywhere}
+.chat-history-heading input {width:100%; min-width:0; min-height:44px; padding:8px 12px; border:1px solid var(--chat-border); border-radius:8px; color:var(--ink); background:white; font:inherit}
 .chat-history-scroll {min-height:0; overflow:auto}
 .chat-list {margin:0; padding:0; list-style:none}
 .chat-list-item {display:grid; gap:4px; width:100%; min-height:44px; padding:12px 16px; border:0; border-bottom:1px solid var(--line); background:transparent; text-align:start; color:var(--ink)}
@@ -97,7 +98,8 @@ h3 {font-size:15px; font-weight:680}
 .chat-list-meta {display:flex; align-items:baseline; justify-content:space-between; flex-wrap:wrap; gap:0 8px}
 .chat-list-meta strong,.chat-heading {overflow-wrap:anywhere}
 .chat-list-item .chat-preview {overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
-.chat-list-item time,.chat-preview,.chat-heading p,.chat-post-meta,.chat-layout .subtext {font-size:14px; line-height:20px; color:var(--muted)}
+.chat-participants {overflow-wrap:anywhere}
+.chat-list-item time,.chat-preview,.chat-participants,.chat-heading p,.chat-post-meta,.chat-layout .subtext {font-size:14px; line-height:20px; color:var(--muted)}
 .chat-history-actions {margin-top:auto; padding:8px 16px; border-top:1px solid var(--line)}
 .chat-back {display:none}
 .chat-heading h2:focus-visible {outline-offset:4px}
@@ -106,7 +108,9 @@ h3 {font-size:15px; font-weight:680}
 .chat-detail > .chat-state {overflow:auto}
 .chat-state {padding:16px; overflow-wrap:anywhere}
 .chat-state p {margin:4px 0 8px}
+.chat-history-notice {padding:4px 16px; font-size:14px}
 .chat-timeline {display:flex; flex-direction:column; align-items:flex-start; gap:16px; flex:1 1 auto; min-height:0; overflow:auto; padding:16px; overscroll-behavior:contain}
+.chat-timeline > button {flex-shrink:0}
 .chat-post {flex:none; width:100%; overflow-wrap:anywhere}
 .chat-post-meta {display:flex; align-items:baseline; flex-wrap:wrap; gap:4px 8px}
 .chat-post-meta strong {color:var(--ink); font-size:16px}
@@ -136,7 +140,7 @@ h3 {font-size:15px; font-weight:680}
 @media(min-width:661px) {
   .issue-filters:has(> .button) {grid-template-columns:minmax(0,1.4fr) minmax(0,1fr) minmax(0,1.4fr) auto}
 }
-#issue-reset-status,#chat-announcement {position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap}
+#issue-reset-status,#chat-announcement,#chat-discovery-status {position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap}
 .issue-selected-labels,.issue-pagination {padding:10px 17px; border-bottom:1px solid var(--line)}
 .issue-pagination {justify-content:center; border-top:1px solid var(--line); border-bottom:0}
 .issue-label {border:1px solid var(--line); cursor:pointer}
