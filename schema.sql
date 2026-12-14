@@ -407,3 +407,67 @@ CREATE UNIQUE INDEX IF NOT EXISTS conversation_tool_completion ON conversation_t
 DROP INDEX IF EXISTS conversation_active_direct_agent;
 CREATE UNIQUE INDEX IF NOT EXISTS conversation_active_direct_request ON conversation_turns(agent_id)
   WHERE status IN ('queued','running') AND chat_thread_id IS NULL AND tool_job_id IS NULL;
+
+-- Nullable metadata lets older cluster snapshots populate conversation_turns without these fields.
+ALTER TABLE conversation_turns ADD COLUMN IF NOT EXISTS reply_attempt integer;
+ALTER TABLE conversation_turns ADD COLUMN IF NOT EXISTS reply_sequence integer;
+ALTER TABLE conversation_turns ADD COLUMN IF NOT EXISTS reply_revision integer;
+ALTER TABLE conversation_turns ADD COLUMN IF NOT EXISTS reply_partial text;
+ALTER TABLE conversation_turns ADD COLUMN IF NOT EXISTS reply_events jsonb;
+ALTER TABLE conversation_turns ADD COLUMN IF NOT EXISTS reply_failure text;
+ALTER TABLE conversation_turns ADD COLUMN IF NOT EXISTS reply_finished_at timestamptz;
+ALTER TABLE conversation_turns ADD COLUMN IF NOT EXISTS reply_retry_blocked boolean;
+ALTER TABLE conversation_turns ADD COLUMN IF NOT EXISTS final_chat_post_id uuid REFERENCES chat_posts;
+CREATE INDEX IF NOT EXISTS conversation_thread_replies ON conversation_turns(chat_thread_id,created_at DESC,id)
+  WHERE chat_reply_requested OR tool_job_id IS NOT NULL;
+
+CREATE OR REPLACE FUNCTION studio_chat_reply_state(turn_status text, partial text, final_post uuid, sequence integer)
+RETURNS text LANGUAGE sql IMMUTABLE AS $$
+  SELECT CASE turn_status
+    WHEN 'running' THEN CASE WHEN COALESCE(partial,'')='' THEN 'working' ELSE 'responding' END
+    WHEN 'succeeded' THEN CASE WHEN final_post IS NOT NULL OR sequence IS NULL THEN 'completed' ELSE 'no_reply' END
+    ELSE turn_status
+  END
+$$;
+
+CREATE OR REPLACE FUNCTION studio_capture_chat_reply() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+  previous_text text := COALESCE(OLD.reply_partial,'');
+  next_text text := COALESCE(NEW.reply_partial,'');
+  text_update text;
+  text_mode text;
+  history jsonb := COALESCE(OLD.reply_events,'[]'::jsonb);
+BEGIN
+  IF (OLD.status, OLD.reply_attempt, previous_text, OLD.final_chat_post_id, OLD.reply_failure)
+    IS NOT DISTINCT FROM (NEW.status, NEW.reply_attempt, next_text, NEW.final_chat_post_id, NEW.reply_failure) THEN
+    RETURN NEW;
+  END IF;
+
+  IF NEW.status IS DISTINCT FROM OLD.status THEN
+    NEW.reply_finished_at := CASE WHEN NEW.status IN ('succeeded','failed','canceled') THEN now() END;
+  END IF;
+  NEW.reply_sequence := COALESCE(OLD.reply_sequence,0)+1;
+  IF previous_text <> next_text THEN
+    IF starts_with(next_text,previous_text) AND OLD.reply_attempt IS NOT DISTINCT FROM NEW.reply_attempt THEN
+      text_mode := 'append';
+      text_update := substr(next_text,char_length(previous_text)+1);
+    ELSE
+      text_mode := 'replace';
+      text_update := next_text;
+    END IF;
+  END IF;
+  IF jsonb_array_length(history) >= 32 THEN
+    history := history - 0;
+  END IF;
+  NEW.reply_events := history || jsonb_build_array(jsonb_build_object(
+    'sequence',NEW.reply_sequence,'attempt',COALESCE(NEW.reply_attempt,1),
+    'state',studio_chat_reply_state(NEW.status,next_text,NEW.final_chat_post_id,NEW.reply_sequence),
+    'textMode',text_mode,'text',text_update,'finalPostId',NEW.final_chat_post_id,'failureCode',NEW.reply_failure));
+  RETURN NEW;
+END $$;
+
+DROP TRIGGER IF EXISTS studio_chat_reply_event ON conversation_turns;
+CREATE TRIGGER studio_chat_reply_event
+  BEFORE UPDATE OF status,reply_attempt,reply_partial,final_chat_post_id,reply_failure ON conversation_turns
+  FOR EACH ROW WHEN (NEW.chat_thread_id IS NOT NULL AND (NEW.chat_reply_requested OR NEW.tool_job_id IS NOT NULL))
+  EXECUTE FUNCTION studio_capture_chat_reply();

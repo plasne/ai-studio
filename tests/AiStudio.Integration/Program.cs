@@ -905,6 +905,32 @@ internal sealed class Peer : IAsyncDisposable
             """);
         if (!OperatingSystem.IsWindows())
             File.SetUnixFileMode(gh, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+
+        var claude = Path.Combine(TestProviderPath, "claude-chat");
+        await File.WriteAllTextAsync(claude, """
+            #!/bin/sh
+            cat >/dev/null
+            case "$*" in *'--output-format stream-json --verbose --include-partial-messages'*) ;; *) exit 1 ;; esac
+            printf '%s\n' '{"type":"stream_event","event":{"type":"message_start"}}'
+            printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"private reasoning"}}}'
+            printf '%s\n' '{"type":"stream_event","parent_tool_use_id":"nested","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"subagent text"}}}'
+            printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"raw tool input"}}}'
+            printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Public answer"}}}'
+            sleep 1
+            printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":" in progress"}}}'
+            sleep 1
+            printf '%s\n' '{"type":"result","is_error":false,"result":"Public answer complete."}'
+            """);
+        if (!OperatingSystem.IsWindows())
+            File.SetUnixFileMode(claude, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        await File.WriteAllTextAsync(Path.Combine(_fixtures, "relay.json"), JsonSerializer.Serialize(new
+        {
+            profiles = new[]
+            {
+                new { id = "demo", harness = "demo", account = "Demo", command = (string?)null },
+                new { id = "claude-chat", harness = "claude", account = "Claude fixture", command = (string?)claude }
+            }
+        }));
     }
 
     public async Task ConfigureTestAccountsAsync()
@@ -1038,6 +1064,16 @@ internal sealed class Peer : IAsyncDisposable
             throw Failure($"{path} expected {(int)expected} but was {(int)response.StatusCode}. {content}");
         using var data = JsonDocument.Parse(content);
         return data.RootElement.Clone();
+    }
+
+    public async Task ExpireConversationLeaseAsync(Guid turn)
+    {
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand(
+            "UPDATE conversation_turns SET lease_until=now()-interval '1 second' WHERE id=$1", connection);
+        command.Parameters.Add(new NpgsqlParameter<Guid> { TypedValue = turn });
+        await command.ExecuteNonQueryAsync();
     }
 
     public async Task<Guid> SeedLegacyContextAsync(Guid company, string kind, string title, string body, Guid? agent = null, Guid? team = null)
