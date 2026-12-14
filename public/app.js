@@ -270,6 +270,12 @@ function render() {
       state.chats.firstMessage.mount(firstMessageRoot, state.chats.list);
       if (firstMessageFocused && focused.isConnected) focused.focus({ preventScroll: true });
     }
+    const composer = $('#chat-composer');
+    const images = composer && existingChatImages();
+    if (images) {
+      images.mount($('#chat-image-composer'), composer, syncExistingImageDraft, Boolean(getChatDraft(activeChatDraftKey()).operation));
+      syncExistingImageDraft();
+    }
     sizeChatLayout();
     if (issueResetStatus.textContent && !content.querySelector('#issue-filters')) issueResetStatus.textContent = '';
     if (chatFocused) {
@@ -333,12 +339,7 @@ function render() {
   }
   if (isChatView(state.view)) {
     if ($('#chat-first-message')) state.chats.firstMessage.mount($('#chat-first-message'), state.chats.list);
-    const form = $('#chat-composer');
-    const images = form && existingChatImages();
-    if (images) {
-      images.mount($('#chat-image-composer'), form, syncExistingImageDraft, Boolean(getChatDraft(activeChatDraftKey()).operation));
-      syncExistingImageDraft();
-    }
+    syncExistingImageDraft();
     showChatImages(content, currentChatDraftScope(), chatRequester());
   } else showChatImages(document.createDocumentFragment(), null, null);
   const discoveryStatus = $('#chat-discovery-status');

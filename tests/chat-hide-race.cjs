@@ -102,8 +102,9 @@ async function verifyHide(repo, browser) {
       const hidden = await confirmHide(raced);
       assert.equal(hidden.visible, false);
       assert.equal(hidden.hiddenThrough, raced);
-      await row(actor).waitFor({ state: 'hidden' });
-      assert.ok(await row(other).isVisible());
+      await row(actor).waitFor({ state: 'detached' });
+      await row(other).waitFor({ state: 'attached' });
+      await post(other, newer).waitFor();
       assert.equal(await otherDraft.inputValue(), 'An independent draft from Sam');
 
       await call(path, { body: restored }, sam.token);

@@ -53,7 +53,7 @@ const call = async (path, body, token, method = body ? 'POST' : 'GET') => {
       const submit = page.getByRole('button', { name: 'Send', exact: true });
       const selected = page.locator('.chat-list-item[aria-current=true]');
       const fits = () => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth);
-      await page.getByText('No chats yet', { exact: true }).waitFor();
+      await page.getByRole('heading', { name: 'No chats yet', exact: true }).waitFor();
       await start.click();
       assert.ok(await picker.evaluate(node => node === document.activeElement));
       assert.ok(await submit.isDisabled());
