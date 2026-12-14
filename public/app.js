@@ -1,3 +1,4 @@
+import { chatImages, clearChatImages, showChatImages } from './chat-images.js';
 import { chatDraftScope, readChatDraft, saveChatDraft, chatDraftStorageFailed, clearChatDraftScope, applyChatHideCursor } from './chat-drafts.js';
 import { FirstMessage, isChatView } from './chat-first-message.js';
 
@@ -313,7 +314,16 @@ function render() {
       state.chats.focusHeading = false;
     }
   }
-  if (isChatView(state.view) && $('#chat-first-message')) state.chats.firstMessage.mount($('#chat-first-message'), state.chats.list);
+  if (isChatView(state.view)) {
+    if ($('#chat-first-message')) state.chats.firstMessage.mount($('#chat-first-message'), state.chats.list);
+    const form = $('#chat-composer');
+    const images = form && existingChatImages();
+    if (images) {
+      images.mount($('#chat-image-composer'), form, syncExistingImageDraft, Boolean(getChatDraft(activeChatDraftKey()).operation));
+      syncExistingImageDraft();
+    }
+    showChatImages(content, currentChatDraftScope(), chatRequester());
+  } else showChatImages(document.createDocumentFragment(), null, null);
 }
 
 function renderAuth() {
@@ -725,12 +735,65 @@ function currentChatDraftScope() {
   return chatDraftScope(state.companyId, state.chats.list?.id);
 }
 
+function activeChatDraftKey() {
+  return chatDraftKey(currentChatDraftScope(), state.chats.selected);
+}
+
+function existingChatImages() {
+  const scope = currentChatDraftScope();
+  return scope && state.chats.selected ? chatImages(scope, state.chats.selected, 'thread', chatRequester()) : null;
+}
+
+function directImageRecipients(draft) {
+  const members = state.chats.thread?.members ?? [];
+  const agents = members.filter(member => member.kind === 'agent');
+  if (members.length === 2 && agents.length === 1) return agents;
+  return agents.filter(member => {
+    if (draft.asks.includes(member.id)) return true;
+    const name = member.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const selected = draft.mentions?.[member.name];
+    return (!selected || selected === member.id) &&
+      new RegExp(`(?<!\\S)@${name}(?=$|[\\s.,!?:;)])`, 'iu').test(draft.body);
+  });
+}
+
+function syncExistingImageDraft() {
+  const images = existingChatImages();
+  const form = $('#chat-composer');
+  if (!form || !images) return;
+  const draft = getChatDraft(activeChatDraftKey());
+  if (!images.loading && Boolean(draft.hasImages) !== Boolean(images.ids.length)) {
+    draft.hasImages = Boolean(images.ids.length);
+    storeChatDraft(activeChatDraftKey(), draft);
+    const badge = content.querySelector(`[data-draft-thread="${CSS.escape(state.chats.selected)}"]`);
+    if (badge) badge.hidden = !hasChatDraft(draft);
+  }
+  const requested = directImageRecipients(draft);
+  const unsupported = draft.attachmentReview?.unsupported ?? requested.filter(agent => !agent.canReceiveImages).map(agent => agent.id);
+  const capable = draft.attachmentReview?.capable ?? requested.filter(agent => agent.canReceiveImages).map(agent => agent.id);
+  const review = $('#chat-image-review');
+  const agents = state.chats.thread?.members ?? [];
+  const statuses = agents.filter(agent => unsupported.includes(agent.id) || capable.includes(agent.id)).map(agent =>
+    `<p>${escape(agent.name)} ${unsupported.includes(agent.id) ? 'can receive text only.' : 'can receive images.'}</p>`).join('');
+  const textOnly = unsupported.length > 0 && draft.body.trim() && !draft.operation;
+  const notice = images.ids.length && !draft.editingImages ? statuses +
+    (textOnly ? `<div class="actions">${button('Keep editing', 'chat-edit-images')}${button('Send text only', 'chat-send-text')}</div>` : '') : '';
+  if (review.dataset.markup !== notice) {
+    review.dataset.markup = notice;
+    review.innerHTML = notice;
+  }
+  $('#chat-send').disabled = chatSends.has(activeChatDraftKey()) || (!draft.operation &&
+    (!images.ready || (!draft.body.trim() && !images.ids.length) || (images.ids.length > 0 && unsupported.length > 0)));
+  const discard = $('#chat-discard-draft');
+  if (discard) discard.disabled = Boolean(draft.operation) || !(hasChatDraft(draft) || images.ids.length);
+}
+
 function getChatDraft(key) {
   return readChatDraft(key) ?? { body: '', asks: [], revision: null, operation: null, rejected: false, saved: [] };
 }
 
 function hasChatDraft(draft) {
-  return Boolean(draft.body || draft.asks.length || draft.operation || draft.saved.length);
+  return Boolean(draft.body || draft.asks.length || draft.operation || draft.saved.length || draft.attachmentReview || draft.hasImages);
 }
 
 function storeChatDraft(key, draft) {
@@ -740,14 +803,14 @@ function storeChatDraft(key, draft) {
 function editChatDraft(changes) {
   const { selected } = state.chats;
   const key = chatDraftKey(currentChatDraftScope(), selected);
-  const draft = { ...getChatDraft(key), ...changes, revision: crypto.randomUUID() };
+  const draft = { ...getChatDraft(key), ...changes, attachmentReview: null, editingImages: false, revision: crypto.randomUUID() };
   storeChatDraft(key, draft);
   const row = content.querySelector(`[data-draft-thread="${CSS.escape(selected)}"]`);
   if (row) row.hidden = !hasChatDraft(draft);
   const discard = $('#chat-discard-draft');
   if (discard) discard.disabled = !hasChatDraft(draft) || Boolean(draft.operation);
   const send = $('#chat-send');
-  if (send) send.disabled = chatSends.has(key) || (!draft.operation && !draft.body.trim());
+  if (send) syncExistingImageDraft();
   const storage = $('#chat-draft-storage');
   if (storage) storage.hidden = !chatDraftStorageFailed(key);
 }
@@ -761,6 +824,7 @@ function completeChatSend(key, operation, accepted) {
     if (accepted) {
       draft.body = '';
       draft.asks = [];
+      draft.mentions = {};
       if (key === chatDraftKey(currentChatDraftScope(), state.chats.selected)) state.chats.mention = null;
     }
   } else if (!accepted) {
@@ -790,22 +854,27 @@ function announceChatSend(message) {
   $('#chat-announcement').textContent = message;
 }
 
-async function sendChatDraft() {
+async function sendChatDraft(textOnly = false) {
   const chat = state.chats;
   const thread = chat.selected;
   const key = chatDraftKey(currentChatDraftScope(), thread);
   const request = chatRequester();
   const draft = getChatDraft(key);
   const retry = Boolean(draft.operation);
-  if (!key || (!retry && !draft.body.trim()) || chatSends.has(key)) return;
+  const images = existingChatImages();
+  const attachmentIds = images?.ids ?? [];
+  if (!key || chatSends.has(key) || (!retry && (textOnly ? !draft.body.trim() :
+    (!images?.ready || (!draft.body.trim() && !attachmentIds.length) || $('#chat-send')?.disabled)))) return;
   const operation = draft.operation ?? { operationId: crypto.randomUUID(), revision: draft.revision,
-    originalBody: draft.body, body: draft.body.trim(), askAgents: draft.asks };
+    originalBody: draft.body, body: draft.body.trim(), askAgents: draft.asks,
+    attachmentIds: textOnly ? [] : attachmentIds, submittedImages: attachmentIds, mentions: draft.mentions };
   const path = `/${thread}`;
   const lookup = () => request(`${path}?operationId=${operation.operationId}`);
   const visible = () => state.chats === chat && chat.selected === thread && ['chat', 'inbox'].includes(state.view);
   const finish = accepted => {
     if (getChatDraft(key).operation?.operationId !== operation.operationId) return;
     completeChatSend(key, operation, accepted);
+    if (accepted) void images?.clear(operation.submittedImages ?? []);
     if (visible()) announceChatSend(accepted ? 'Message sent.' : 'Message wasn’t sent.');
   };
   storeChatDraft(key, { ...draft, operation, rejected: false });
@@ -814,8 +883,15 @@ async function sendChatDraft() {
   render();
   try {
     const previous = retry ? await lookup() : null;
-    const payload = { operationId: operation.operationId, body: operation.body, askAgents: operation.askAgents };
-    if (!previous?.postId && !(await request(path, payload)).id) throw new Error('Missing delivery acknowledgement.');
+    const payload = { operationId: operation.operationId, body: operation.body,
+      askAgents: operation.askAgents, attachmentIds: operation.attachmentIds, mentions: operation.mentions };
+    const result = previous?.postId ? { id: previous.postId } : await request(path, payload);
+    if (result.attachmentReview) {
+      const current = getChatDraft(key);
+      storeChatDraft(key, { ...current, operation: null, attachmentReview: result.attachmentReview, editingImages: false });
+      return;
+    }
+    if (!result.id) throw new Error('Missing delivery acknowledgement.');
     finish(true);
   } catch (error) {
     const rejected = retry ? [400, 413, 422] : [400, 401, 403, 404, 413, 422, 429];
@@ -843,20 +919,20 @@ async function sendChatDraft() {
 function chatRequester() {
   const token = state.view === 'chat' ? state.chatGuest.token : state.token;
   const company = state.view === 'chat' ? state.chatGuest.company : state.companyId;
-  return (path, body) => sendChatRequest(company, token, path, body);
+  return (path, body, signal) => sendChatRequest(company, token, path, body, signal);
 }
 
 function chatRequest(path, body) {
   return chatRequester()(path, body);
 }
 
-async function sendChatRequest(company, token, path = '', body) {
+async function sendChatRequest(company, token, path = '', body, signal) {
   const route = path === '/session' ? path : `/${encodeURIComponent(company)}${path}`;
   const response = await fetch(`/api/chats${route}`, {
     method: body ? 'POST' : 'GET',
     headers: { ...(body ? { 'Content-Type': 'application/json' } : {}), ...(token ? { Authorization: `Bearer ${token}` } : {}) },
     ...(body ? { body: JSON.stringify(body) } : {}),
-    signal: AbortSignal.timeout(10_000),
+    signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(10_000)]) : AbortSignal.timeout(10_000),
   });
   const result = await response.json();
   if (!response.ok) throw Object.assign(new Error(result.error || 'Could not load chats.'), { status: response.status });
@@ -904,7 +980,11 @@ async function refreshChats() {
     if (state.chats !== chat) return;
     chat.list = list;
     const scope = currentChatDraftScope();
-    for (const [id, cursor] of Object.entries(list.hiddenThrough ?? {})) applyChatHideCursor(scope, id, cursor);
+    for (const [id, cursor] of Object.entries(list.hiddenThrough ?? {})) {
+      if (scope && cursor && readChatDraft(`${scope}${id}:hidden-through`) !== cursor)
+        void chatImages(scope, id, 'thread', request).clear();
+      applyChatHideCursor(scope, id, cursor);
+    }
     if (selected && chat.selected === selected && !thread) {
       Object.assign(chat, { selected: '', thread: null, older: [], cursor: null, pane: 'history', historyRestore: null });
     }
@@ -920,6 +1000,7 @@ async function refreshChats() {
       const { operation } = getChatDraft(key);
       if (operation && thread.posts.some(post => post.operationId === operation.operationId)) {
         completeChatSend(key, operation, true);
+        void chatImages(scope, selected, 'thread', request).clear(operation.submittedImages ?? []);
         if (chatSends.has(key)) announceChatSend('Message sent.');
       }
       if (opening) {
@@ -928,6 +1009,7 @@ async function refreshChats() {
           request(`/${selected}?operationId=${operation.operationId}`).then(receipt => {
             if (receipt.postId) {
               completeChatSend(key, operation, true);
+              void chatImages(scope, selected, 'thread', request).clear(operation.submittedImages ?? []);
               if (state.chats === chat && ['chat', 'inbox'].includes(state.view)) render();
             }
           }).catch(() => {});
@@ -1079,7 +1161,7 @@ function renderInbox() {
     ${state.view === 'chat' ? button('Sign out', 'chat-sign-out') : ''}`;
   const scope = currentChatDraftScope();
   const threads = list?.threads.length ? `<ul class="chat-list">${list.threads.map(item => `<li>
-    <button class="chat-list-item" type="button" data-action="chat-select" data-value="${escape(item.id)}"${chat.selected === item.id ? ' aria-current="true"' : ''}>
+    <button class="chat-list-item" type="button" data-action="chat-select" data-value="${escape(item.id)}"${!firstMessage?.active && chat.selected === item.id ? ' aria-current="true"' : ''}>
       <span class="chat-list-meta"><strong>${escape(item.title)}</strong>${chatTime(item.updatedAt)}
         <span class="chat-draft-badge" data-draft-thread="${escape(item.id)}"${hasChatDraft(getChatDraft(chatDraftKey(scope, item.id))) ? '' : ' hidden'}>Draft</span></span>
       ${item.preview ? `<span class="chat-preview">${escape(item.preview)}</span>` : ''}
@@ -1123,7 +1205,7 @@ function renderChatThread(chat, list, thread) {
     ${chat.positionNotice ? `<p role="status">${escape(chat.positionNotice)}</p>` : ''}
     <div class="chat-timeline" role="region" aria-label="Chat messages" data-thread="${escape(thread.chat.id)}" tabindex="0" id="chat-timeline">
     ${chat.cursor ? button('Earlier messages', 'chat-earlier') : ''}
-    ${posts.map(post => renderChatPost(post, list.id)).join('')}
+    ${posts.map(post => renderChatPost(post, list.id, thread.chat.id)).join('')}
     ${pending ? `<article class="chat-post">
       <div class="chat-post-meta"><strong>You</strong><span>Sending…</span></div><p>${escape(draft.operation.body)}</p>
     </article>` : posts.length ? '' : '<p class="subtext">No messages yet</p>'}
@@ -1133,6 +1215,7 @@ function renderChatThread(chat, list, thread) {
     <form id="chat-composer" class="chat-composer" aria-label="Compose a message">
       <textarea id="chat-draft" name="body" rows="1" maxlength="20000" aria-label="Message" placeholder="Write a message or @mention someone">\n${escape(draft.body)}</textarea>
       <div id="chat-mentions">${chatMentionChoices(chat)}</div>
+      <div id="chat-image-composer"></div><div id="chat-image-review" aria-live="polite"></div>
       <p id="chat-draft-storage" class="subtext" role="status"${chatDraftStorageFailed(key) ? '' : ' hidden'}>Draft only available in this tab.</p>
       ${draft.rejected ? '<p class="chat-delivery-error">Message wasn’t sent. Review the message and try again.</p>'
         : delivery === 'checking' ? '<p class="subtext">Checking delivery…</p>'
@@ -1157,12 +1240,18 @@ function renderChatThread(chat, list, thread) {
     </form>`;
 }
 
-function renderChatPost(post, identity) {
+function renderChatPost(post, identity, threadId) {
   const mine = post.kind === 'human' && post.author === identity;
   return `<article class="chat-post" data-post-id="${escape(post.id)}">
     <div class="chat-post-meta"><strong>${escape(mine ? 'You' : post.authorName)}</strong>
     ${mine ? '<span>Sent</span>' : post.kind === 'agent' ? '<span>Agent</span>' : ''}${chatTime(post.createdAt)}</div>
-    <p>${escape(post.body)}</p>
+    ${post.body ? `<p>${escape(post.body)}</p>` : ''}
+    ${(post.images ?? []).map(image => `<figure class="chat-post-image" data-post-image="${escape(image.id)}"
+      data-thread-id="${escape(threadId)}" data-image-name="${escape(image.fileName)}"
+      data-image-type="${escape(image.contentType)}" data-image-size="${escape(image.byteCount)}">
+      <img hidden alt="${escape(image.fileName)}"><figcaption>${escape(image.fileName)}</figcaption>
+      <a hidden target="_blank" rel="noopener">View full size</a> <a hidden download="${escape(image.fileName)}">Download</a>
+      <span role="status" class="subtext">Loading image…</span></figure>`).join('')}
   </article>`;
 }
 
@@ -1186,6 +1275,7 @@ function setupFirstMessage(chat, list) {
   const request = chatRequester();
   const view = state.view;
   return new FirstMessage({
+    imageScope: currentChatDraftScope(),
     scope: `${state.view === 'chat' ? state.chatGuest.company : state.companyId}:${list.id}`,
     request,
     escape,
@@ -2833,6 +2923,7 @@ const actions = {
   'chat-new': () => openFirstChat(),
   'chat-resume-first': id => openFirstChat(id),
   'chat-sign-out': () => {
+    void clearChatImages(currentChatDraftScope());
     clearChatDraftScope(currentChatDraftScope());
     state.chats.firstMessage?.clear();
     state.chatGuest = { token: '', company: null };
@@ -2851,10 +2942,18 @@ const actions = {
     render();
     $('#chat-timeline')?.focus({ preventScroll: true });
   },
+  'chat-send-text': () => sendChatDraft(true),
+  'chat-edit-images': () => {
+    const key = activeChatDraftKey();
+    storeChatDraft(key, { ...getChatDraft(key), editingImages: true });
+    syncExistingImageDraft();
+    $('#chat-draft')?.focus();
+  },
   'chat-discard-draft': () => {
     const key = chatDraftKey(currentChatDraftScope(), state.chats.selected);
     if (getChatDraft(key).operation) return;
     saveChatDraft(key, null);
+    void existingChatImages()?.clear();
     state.chats.mention = null;
     render();
     $('#chat-draft')?.focus();
@@ -2868,7 +2967,7 @@ const actions = {
     if (!chat.mention || !member || !input) return;
     const prefix = `${input.value.slice(0, chat.mention.start)}@${member.name} `;
     input.value = prefix + input.value.slice(chat.mention.end);
-    editChatDraft({ body: input.value });
+    editChatDraft({ body: input.value, mentions: { ...getChatDraft(activeChatDraftKey()).mentions, [member.name]: member.id } });
     chat.mention = null;
     sizeChatDraft(input);
     $('#chat-mentions').innerHTML = '';

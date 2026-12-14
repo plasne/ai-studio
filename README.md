@@ -101,3 +101,9 @@ dotnet run --project deploy/GatewaySmoke/GatewaySmoke.csproj
 ```
 
 The integration tests use isolated PostgreSQL schemas and demo accounts. Follow the C# test runner startup output for database settings. The gateway smoke runs entirely locally without Azure resources.
+
+### Chat images
+
+A Codex relay profile can receive up to four PNG, JPEG, or WebP images of 10 MB each when its local configuration opts in with `"nativeChatImages": true` and the installed Codex CLI supports native image input through `codex exec --image`. Set this on the existing profile entry in the relay's local JSON configuration. The relay advertises the capability on its next heartbeat. Only agents requested to reply receive image input. Claude Code and Local demo profiles can receive text requests.
+
+To exercise attachment delivery against a local PostgreSQL database, build `Studio/Studio.csproj` and run `dotnet run --project tests/AiStudio.Integration -- --chats-only`. With Playwright and Chromium installed, set `STUDIO_TEST_IMAGE_BROWSER=1` to cover both composer entry points. Set `STUDIO_TEST_LIVE_CODEX=1` as well to run the synthetic image batch through an authenticated local Codex CLI. The live scenario submits generated color swatches. Run the integration suite without `--chats-only` for gateway handoff coverage.

@@ -18,20 +18,19 @@ internal sealed partial class ChatApi
     {
         var operation = Id(body.Property("operationId").Optional(), "Operation");
         var title = body.Property("title").Text("Chat name", 160, required: false);
-        var message = body.Property("body").Text("Message", 20000);
+        var attachmentIds = ChatPostImages.AttachmentIds(body);
+        var draft = attachmentIds.Length == 0 ? (Guid?)null : Id(body.Property("draftId").Optional(), "Draft");
+        var message = body.Property("body").Text("Message", 20000, required: attachmentIds.Length == 0);
         var people = Members(body, "people").Append(identity.Id)
             .Select(person => person == "operator" ? person : Id(person, "Person").ToString("D"))
             .Distinct().Order(StringComparer.Ordinal).ToArray();
         var agents = AgentIds(body, "agents");
         var asks = AgentIds(body, "askAgents");
         var confirmedUnavailable = AgentIds(body, "confirmedUnavailable");
-        var selections = body.Property("mentions");
-        Require(selections.ValueKind is JsonValueKind.Undefined or JsonValueKind.Object, 400, "Expected mention identities.");
-        var mentions = selections.ValueKind == JsonValueKind.Object
-            ? new SortedDictionary<string, string?>(selections.EnumerateObject().GroupBy(item => item.Name, StringComparer.Ordinal)
-                .ToDictionary(items => items.Key, items => items.Last().Value.Optional(), StringComparer.Ordinal), StringComparer.Ordinal)
-            : new SortedDictionary<string, string?>(StringComparer.Ordinal);
-        var fingerprint = Digest(JsonSerializer.Serialize(new { title, message, people, agents, asks, confirmedUnavailable, mentions }));
+        var mentions = ReadMentionSelections(body);
+        var fingerprint = Digest(draft is null
+            ? JsonSerializer.Serialize(new { title, message, people, agents, asks, confirmedUnavailable, mentions })
+            : JsonSerializer.Serialize(new { title, message, people, agents, asks, confirmedUnavailable, mentions, draft, attachmentIds }));
 
         // Wait for any concurrent use of this key before reading its committed result.
         await ExecuteAsync(conn, tx, "SELECT pg_advisory_xact_lock(hashtextextended($1,0))",
@@ -60,6 +59,9 @@ internal sealed partial class ChatApi
         if (!unavailable.SequenceEqual(confirmedUnavailable))
             return new { replyReview = new { unavailable, available = effective } };
 
+        var attachmentReview = await ChatPostImages.ReviewAsync(conn, tx, requested, attachmentIds, ct);
+        if (attachmentReview is not null) return new { attachmentReview };
+
         if (title.Length == 0)
         {
             title = string.Join(", ", members.Where(member => member.Id != identity.Id).Select(member => member.Name));
@@ -67,12 +69,24 @@ internal sealed partial class ChatApi
         }
         var thread = await InsertThreadAsync(conn, tx, company, people, agents, title, ct);
         var post = await AddPostAsync(conn, tx, thread, "human", identity.Id, identity.Name, message, ct);
+        if (draft is Guid draftId)
+            await ChatPostImages.CommitAsync(conn, tx, company, identity.Id, new(draftId, "draft"), attachmentIds, post, ct);
         await QueueTurnsAsync(conn, tx, thread, post, wake, effective, ct, wake.Where(available.Contains).ToArray());
         await ExecuteAsync(conn, tx, """
             INSERT INTO chat_post_receipts(company_id,actor,operation_id,fingerprint,thread_id,post_id,first_message)
             VALUES ($1,$2,$3,$4,$5,$6,true)
             """, [company, identity.Id, operation, fingerprint, thread, post], ct);
         return new { delivery = new { id = thread, postId = post } };
+    }
+
+    private static SortedDictionary<string, string?> ReadMentionSelections(JsonElement body)
+    {
+        var selections = body.Property("mentions");
+        Require(selections.ValueKind is JsonValueKind.Undefined or JsonValueKind.Object, 400, "Expected mention identities.");
+        return selections.ValueKind == JsonValueKind.Object
+            ? new SortedDictionary<string, string?>(selections.EnumerateObject().GroupBy(item => item.Name, StringComparer.Ordinal)
+                .ToDictionary(items => items.Key, items => items.Last().Value.Optional(), StringComparer.Ordinal), StringComparer.Ordinal)
+            : new SortedDictionary<string, string?>(StringComparer.Ordinal);
     }
 
     private static Guid[] AgentIds(JsonElement body, string key) =>

@@ -4,7 +4,7 @@ using System.Text.RegularExpressions;
 namespace AiStudio.Relay;
 
 internal sealed record ProviderProfile(string Id, string Harness, string Account, string? Command,
-    IReadOnlyDictionary<string, string> Environment);
+    IReadOnlyDictionary<string, string> Environment, bool NativeChatImages = false);
 internal sealed record RelayConfig(IReadOnlyDictionary<string, ProviderProfile> Profiles,
     IReadOnlyDictionary<string, string> Repositories, string WorkspaceRoot);
 
@@ -76,7 +76,7 @@ internal sealed class RelayConfigFile(string? profilePath)
             if (profile.Harness is not ("codex" or "claude" or "copilot" or "demo") || string.IsNullOrWhiteSpace(profile.Account))
                 throw new InvalidOperationException($"Profile {profile.Id} needs a supported harness and account label.");
             profiles.Add(profile.Id, new ProviderProfile(profile.Id, profile.Harness, profile.Account, profile.Command,
-                ProcessEnvironment(profile, root)));
+                ProcessEnvironment(profile, root), profile.Harness == "codex" && profile.NativeChatImages));
         }
         if (profiles.Count == 0) throw new InvalidOperationException("Define at least one relay profile.");
 
@@ -137,5 +137,5 @@ internal sealed class RelayConfigFile(string? profilePath)
     private sealed record Configuration(string? TokenFile, string? WorkspaceRoot,
         Dictionary<string, string>? Repositories, Profile[]? Profiles);
     private sealed record Profile(string? Id, string? Harness, string? Account, string? Command,
-        Dictionary<string, string>? Env, string[]? CopyEnv, Dictionary<string, string>? EnvFrom);
+        Dictionary<string, string>? Env, string[]? CopyEnv, Dictionary<string, string>? EnvFrom, bool NativeChatImages = false);
 }

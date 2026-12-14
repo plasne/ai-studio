@@ -59,6 +59,7 @@ internal static class ChatScenario
             "Invited people see their group chat.");
         Check(!(await peer.CallAsync(chats, token: outsider)).Records("threads").Any(), "Other people see no group chat.");
         await peer.CallAsync(group, expected: HttpStatusCode.NotFound, token: outsider);
+        await ChatImageUploadScenario.RunAsync(peer, chats, thread, guestToken, outsider);
         await peer.CallAsync(group, new { body = "@Reviewer Can you review this plan?" }, token: guestToken);
         var reviewer = await ClaimAsync();
         Check(reviewer.GetProperty("agent").Id() == agents[1] && reviewer.GetProperty("replyRequested").GetBoolean() &&

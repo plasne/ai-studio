@@ -12,7 +12,7 @@ internal sealed partial class SyncStore(NpgsqlDataSource database)
 {
     internal static readonly JsonSerializerOptions Wire = new(JsonSerializerDefaults.Web);
     private static readonly string[] Tables =
-        ["companies", "departments", "teams", "roles", "agents", "context_entries", "company_work_repositories", "runners", "agent_chat_routes", "work", "runs", "context_policy_proposals", "messages", "chat_threads", "chat_members", "chat_posts", "chat_post_receipts", "conversation_turns", "conversation_jobs", "reviews", "schedules", "activity_people", "activity_person_roles", "activity_workflows", "activities", "activity_events", "activity_decisions", "activity_watchers", "activity_alerts", "sync_receipts"];
+        ["companies", "departments", "teams", "roles", "agents", "context_entries", "company_work_repositories", "runners", "agent_chat_routes", "work", "runs", "context_policy_proposals", "messages", "chat_threads", "chat_members", "chat_posts", "chat_post_images", "chat_post_receipts", "conversation_turns", "conversation_jobs", "reviews", "schedules", "activity_people", "activity_person_roles", "activity_workflows", "activities", "activity_events", "activity_decisions", "activity_watchers", "activity_alerts", "sync_receipts"];
     private static readonly string SnapshotQuery = $"""
         WITH image AS (SELECT jsonb_build_object({string.Join(", ", Tables.Select(table =>
             $"'{table}', (SELECT COALESCE(jsonb_agg(to_jsonb(row) ORDER BY row.id), '[]') FROM {table} row)"))}) AS data)
@@ -47,7 +47,7 @@ internal sealed partial class SyncStore(NpgsqlDataSource database)
         Require(image.Data is { ValueKind: JsonValueKind.Object }, 502, "Invalid sync snapshot.");
         var data = image.Data!.Value;
         Require(Tables.All(table => data.TryGetProperty(table, out var records)
-            ? records.ValueKind == JsonValueKind.Array : table is "conversation_jobs" or "chat_post_receipts"),
+            ? records.ValueKind == JsonValueKind.Array : table is "conversation_jobs" or "chat_post_receipts" or "chat_post_images"),
             502, "Invalid sync snapshot.");
         await Sql.ExecuteAsync(connection, transaction, $"TRUNCATE {string.Join(", ", Tables)}", [], ct);
         foreach (var table in Tables)

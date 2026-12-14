@@ -384,3 +384,13 @@ button.org-disclosure:hover {background:var(--paper)}
 .chat-first-message .assignment-options {max-height:12rem; overflow:auto}
 .chat-first-message .chat-first-fields :is(input,textarea,select) {max-width:100%}
 .chat-first-message textarea {resize:vertical}
+
+.chat-images {display:flex; flex-wrap:wrap; align-items:center; gap:8px}
+.chat-image-picker {position:relative; overflow:hidden; cursor:pointer}
+.chat-image-picker input {position:absolute; inset:0; inline-size:100%; block-size:100%; opacity:0; cursor:pointer}
+.chat-image-picker:focus-within {outline:3px solid var(--focus, #1559ae); outline-offset:2px}
+.chat-images ul {width:100%; margin:0; padding:0; list-style:none}
+.chat-images li {display:flex; align-items:center; flex-wrap:wrap; gap:8px; margin-block:8px; overflow-wrap:anywhere}
+.chat-images li img {width:44px; height:44px; border-radius:6px; object-fit:cover}
+.chat-post-image {margin:8px 0; overflow-wrap:anywhere}
+.chat-post-image img {max-inline-size:min(100%, 320px); max-block-size:220px; object-fit:contain}

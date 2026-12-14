@@ -1,3 +1,4 @@
+using System.Buffers.Text;
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
@@ -6,7 +7,8 @@ namespace AiStudio.Relay;
 
 internal sealed record RelayConversation(Guid Id, Guid LeaseToken, string ProfileId, RelayAgent Agent,
     RelayConversationMessage[]? Messages, string? Context, string? Instructions = null, string? ThreadTitle = null, bool ReplyRequested = false,
-    JsonElement? ToolResult = null, string? OriginalRequest = null, bool StreamReply = false);
+    JsonElement? ToolResult = null, string? OriginalRequest = null, bool StreamReply = false, RelayConversationImage[]? Images = null);
+internal sealed record RelayConversationImage(Guid Id, string FileName, string ContentType, int ByteCount);
 internal sealed record RelayConversationMessage(string FromType, string Body, string? FromName = null, bool IsPrompt = false);
 
 internal static class ConversationHarness
@@ -39,9 +41,12 @@ internal static class ConversationHarness
     internal static bool Supports(string? harness) => harness is "codex" or "claude" or "demo";
 
     public static async Task<HarnessOutcome> ExecuteAsync(ProviderProfile profile, RelayConversation conversation,
-        RunToolsConnection tools, Action<string>? answer, CancellationToken cancellationToken)
+        RunToolsConnection tools, Func<Guid, int, CancellationToken, Task<JsonElement>> downloadImage,
+        Action<string>? answer, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        if (conversation.Images is { Length: > 0 } && !profile.NativeChatImages)
+            return new HarnessOutcome("failed", Error: "The selected profile can no longer receive chat images.");
         if (profile.Harness == "demo")
         {
             await Task.Delay(200, cancellationToken);
@@ -74,6 +79,34 @@ internal static class ConversationHarness
             var replyPath = codex ? Path.Combine(workspace.FullName, "reply.txt") : null;
             var info = CreateStartInfo(profile, workspace.FullName, conversation.Instructions,
                 conversation.ThreadTitle is not null, replyPath, tools, answer is not null);
+            if (conversation.Images is { Length: > 0 } images)
+            {
+                var paths = new List<string>();
+                foreach (var image in images)
+                {
+                    var extension = image.ContentType switch
+                    {
+                        "image/png" => "png",
+                        "image/jpeg" => "jpg",
+                        "image/webp" => "webp",
+                        _ => throw new InvalidOperationException("Unrecognized conversation image format.")
+                    };
+                    var fileName = $"image-{paths.Count + 1}.{extension}";
+                    await using var file = File.Create(Path.Combine(workspace.FullName, fileName));
+                    for (var offset = 0; offset < image.ByteCount;)
+                    {
+                        var payload = await downloadImage(image.Id, offset, cancellationToken);
+                        var bytes = Base64Url.DecodeFromChars(payload.GetProperty("data").GetString()!);
+                        if (bytes.Length == 0 || bytes.Length > image.ByteCount - offset)
+                            throw new InvalidOperationException("The runner received an incomplete conversation image.");
+                        await file.WriteAsync(bytes, cancellationToken);
+                        offset += bytes.Length;
+                    }
+                    paths.Add(fileName);
+                }
+                info.ArgumentList.Insert(info.ArgumentList.Count - 1, "--image");
+                info.ArgumentList.Insert(info.ArgumentList.Count - 1, string.Join(',', paths));
+            }
             var stdout = new StringBuilder();
             var exceeded = false;
             var stream = answer is null ? null : new ConversationOutput(codex, answer);
@@ -184,6 +217,7 @@ internal static class ConversationHarness
             originalRequest = conversation.ToolResult is null ? null : Excerpt(conversation.OriginalRequest, 3000),
             backgroundResult = conversation.ToolResult,
             recentMessages = recent,
+            attachedImages = conversation.Images?.Select(image => image.FileName),
             request = conversation.ToolResult is not null
                 ? "Respond in this thread with the background result for the original request. Use the recent messages to avoid repeating what was already reported. Disclose partial results and errors."
                 : conversation.ThreadTitle is null ? "Address the new messages in the thread, and answer operator questions directly."

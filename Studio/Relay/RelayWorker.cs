@@ -47,7 +47,7 @@ public static class RelayWorker
             var config = await configFile.LoadAsync(cancellationToken);
             var reply = await connection.PostAsync("/heartbeat", new
             {
-                profiles = config.Profiles.Values.Select(p => new { p.Id, p.Harness, p.Account }),
+                profiles = config.Profiles.Values.Select(p => new { p.Id, p.Harness, p.Account, p.NativeChatImages }),
                 repositories = config.Repositories.Keys,
             }, cancellationToken);
             claimLanes = reply.TryGetProperty("claimLanes", out var lanes) && lanes.ValueKind == JsonValueKind.True;
@@ -215,7 +215,9 @@ public static class RelayWorker
                     throw new InvalidOperationException("This conversation profile is no longer configured on the relay.");
                 var tools = new RunToolsConnection($"{connection.Origin}/api/run-tools/conversation/{conversation.Id:D}",
                     conversation.LeaseToken.ToString("D"));
-                outcome = await ConversationHarness.ExecuteAsync(profile, conversation, tools,
+                Task<JsonElement> DownloadImage(Guid id, int offset, CancellationToken ct) =>
+                    connection.PostAsync(route + "/image", new { conversation.LeaseToken, id, offset }, ct);
+                outcome = await ConversationHarness.ExecuteAsync(profile, conversation, tools, DownloadImage,
                     conversation.StreamReply ? text => Volatile.Write(ref latestAnswer, text) : null, cancellation.Token);
             }
             catch (OperationCanceledException) when (cancellation.IsCancellationRequested)

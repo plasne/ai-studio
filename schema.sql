@@ -371,6 +371,24 @@ CREATE TABLE IF NOT EXISTS chat_posts (
   created_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
 CREATE INDEX IF NOT EXISTS chat_post_history ON chat_posts(thread_id,created_at DESC,id DESC);
+-- Local staging expires independently of the replicated chat tables.
+CREATE TABLE IF NOT EXISTS chat_image_uploads (
+  company_id uuid NOT NULL,
+  actor text NOT NULL,
+  id uuid NOT NULL,
+  destination_id uuid NOT NULL,
+  destination_kind text NOT NULL CHECK (destination_kind IN ('draft','thread')),
+  file_name text NOT NULL,
+  content_type text NOT NULL CHECK (content_type IN ('image/png','image/jpeg','image/webp')),
+  byte_count integer NOT NULL CHECK (byte_count BETWEEN 1 AND 10000000),
+  contents bytea NOT NULL DEFAULT '',
+  expires_at timestamptz NOT NULL,
+  PRIMARY KEY (company_id,actor,id),
+  CHECK (octet_length(contents) <= byte_count)
+);
+CREATE INDEX IF NOT EXISTS chat_image_upload_scope
+  ON chat_image_uploads(company_id,actor,destination_id,destination_kind);
+CREATE INDEX IF NOT EXISTS chat_image_upload_expiry ON chat_image_uploads(expires_at);
 ALTER TABLE chat_posts ADD COLUMN IF NOT EXISTS wake_agents uuid[] NOT NULL DEFAULT '{}';
 ALTER TABLE chat_posts ADD COLUMN IF NOT EXISTS reply_agents uuid[] NOT NULL DEFAULT '{}';
 
@@ -489,3 +507,18 @@ CREATE TRIGGER studio_chat_reply_event
   BEFORE UPDATE OF status,reply_attempt,reply_partial,final_chat_post_id,reply_failure ON conversation_turns
   FOR EACH ROW WHEN (NEW.chat_thread_id IS NOT NULL AND (NEW.chat_reply_requested OR NEW.tool_job_id IS NOT NULL))
   EXECUTE FUNCTION studio_capture_chat_reply();
+
+-- The metadata follows Chat history snapshots. The data is copied in bounded chunks.
+CREATE TABLE IF NOT EXISTS chat_post_images (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  post_id uuid NOT NULL REFERENCES chat_posts ON DELETE CASCADE,
+  position integer NOT NULL CHECK (position BETWEEN 1 AND 4),
+  file_name text NOT NULL,
+  content_type text NOT NULL,
+  byte_count integer NOT NULL CHECK (byte_count BETWEEN 1 AND 10000000),
+  UNIQUE(post_id,position)
+);
+CREATE TABLE IF NOT EXISTS chat_image_contents (
+  id uuid PRIMARY KEY,
+  contents bytea NOT NULL CHECK (octet_length(contents) BETWEEN 1 AND 10000000)
+);
