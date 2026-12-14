@@ -1,4 +1,6 @@
 {
+  "surface": "Standalone design prototype, not real app shell",
+  "prototypeSha256": "cf219f8b3c9e9a16352b10c794cf2c9ce517308478caebdd2dff25a3711d018f",
   "chromium": "145.0.7632.6",
   "results": [
     {
@@ -53,7 +55,7 @@
         "Pre-confirmation disclosure, disabled existing add, simulated add, keyboard selection/removal and focus return; independent new-chat send; named pending run",
         "Verified runner-move copy names Quill once, skips pending/cross-agent replay, opens its run receipt and makes no claim about unavailable fields",
         "Action-required disclosure and separate authorized diagnostics preview",
-        "Personal hide Escape/focus, failure and retry, successor and last-chat empty state, newer-message draft protection",
+        "Personal Delete thread for group, direct human and direct agent; cancel/Escape and focus; failure keeps draft/image through reload; retry, successor and empty list; subsequent activity does not resurface or notify; old link unavailable; independent fixture view untouched",
         "Draft text/image restore, Shift+Enter and synthetic IME guard, send rejection/retry, reply stop/partial/retry without repost or rebinding older receipt"
       ]
     },
@@ -109,7 +111,7 @@
         "Pre-confirmation disclosure, disabled existing add, simulated add, keyboard selection/removal and focus return; independent new-chat send; named pending run",
         "Verified runner-move copy names Quill once, skips pending/cross-agent replay, opens its run receipt and makes no claim about unavailable fields",
         "Action-required disclosure and separate authorized diagnostics preview",
-        "Personal hide Escape/focus, failure and retry, successor and last-chat empty state, newer-message draft protection",
+        "Personal Delete thread for group, direct human and direct agent; cancel/Escape and focus; failure keeps draft/image through reload; retry, successor and empty list; subsequent activity does not resurface or notify; old link unavailable; independent fixture view untouched",
         "Draft text/image restore, Shift+Enter and synthetic IME guard, send rejection/retry, reply stop/partial/retry without repost or rebinding older receipt"
       ]
     }

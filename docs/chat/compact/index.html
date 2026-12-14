@@ -132,6 +132,8 @@ dialog h2 { font-size:20px; margin-bottom:4px }
 dialog p { margin:4px 0 8px }
 .dialog-actions { justify-content:flex-end; margin-top:8px }
 .outlined,.chip { border:1px solid var(--cp-text-soft) }
+.destructive { color:var(--cp-text); border:1px solid var(--cp-danger); font-weight:650 }
+.destructive:hover { background:var(--cp-accent-soft) }
 .chip { border-radius:10px; padding-left:8px; font-size:13px }
 .picker { margin-top:8px }
 .history-boundary { padding:8px; border-inline-start:2px solid var(--cp-accent); background:var(--cp-surface-soft); font-size:14px }
@@ -258,21 +260,35 @@ let chats = [
   {id:'field', title:'Trail guide', members:['mara','atlas','quill'], run:simulateSwitch ? 'R16' : 'R18',
     posts:simulateSwitch ? intake.slice(0, -3) : intake, preview:'Field notes and a checklist'},
   ...(scenario === 'empty' ? [] : [{id:'signs', title:'Wayfinding signs', members:['quill'], run:'R19', posts:[], preview:'Waiting for the first note'}]),
+  ...(scenario === 'delete-types' ? [{id:'mara', title:'Mara Vale', members:['mara'], posts:[], preview:'Direct chat'}] : []),
 ];
 if (scenario === 'action') intake.push({id:'need1', kind:'action', text:'Atlas needs your approval before it can continue.'});
-let next = 0, nextRun = 19, selected = 'field', returnTo, noticeTimer, picker, hideFailed = false, sendFailed = false;
+let next = 0, nextRun = 19, selected, unavailableLink = false, returnTo, noticeTimer, picker, deleteFailed = false, sendFailed = false;
 const drafts = {};
 const draft = () => drafts[selected] ??= {text:'', members:[], files:[], ask:null, position:null};
 const active = () => chats.find(chat => chat.id === selected);
+const visibleChats = () => chats.filter(chat => !deleted.has(chat.id));
 const members = () => active()?.members ?? draft().members;
 const modal = $('modal');
 const timeline = document.querySelector('.timeline');
 const storage = `compact-chat-study:${scenario ?? 'normal'}`;
+const deletionStorage = `${storage}:deleted`;
+let deleted = new Set();
 let storageFailed = false;
 try {
+  deleted = new Set(JSON.parse(sessionStorage.getItem(deletionStorage) ?? '[]'));
   const saved = JSON.parse(sessionStorage.getItem(storage) ?? '{}');
-  for (const [id, value] of Object.entries(saved)) drafts[id] = {...value};
+  for (const [id, value] of Object.entries(saved)) if (!deleted.has(id)) drafts[id] = {...value};
 } catch { storageFailed = true; }
+const incoming = chats.find(chat => chat.id === params.get('activity'));
+if (incoming) {
+  incoming.posts.push({id:'later', kind:'reply', by:person(incoming.members[0]).name, time:'Now', text:'Later fixture message'});
+  incoming.preview = 'Later fixture message';
+  chats = [incoming, ...chats.filter(chat => chat !== incoming)];
+}
+const linked = params.get('thread');
+unavailableLink = linked !== null && !visibleChats().some(chat => chat.id === linked);
+selected = linked === null ? visibleChats()[0]?.id ?? null : unavailableLink ? null : linked;
 function persist() {
   try { sessionStorage.setItem(storage, JSON.stringify(Object.fromEntries(Object.entries(drafts).filter(([id]) => !id.startsWith('local-'))))); }
   catch { storageFailed = true; }
@@ -294,12 +310,13 @@ const close = () => modal.close();
 const done = '<div class="dialog-actions"><button class="outlined" id="done">Done</button></div>';
 function list() {
   const term = $('search').value.toLowerCase();
-  const rows = chats.filter(c => `${c.title} ${names(c.members)} ${c.preview}`.toLowerCase().includes(term));
+  const visible = visibleChats();
+  const rows = visible.filter(c => `${c.title} ${names(c.members)} ${c.preview}`.toLowerCase().includes(term));
   $('chat-list').innerHTML = `${drafts.new?.members.length || drafts.new?.text || drafts.new?.files.length ?
     '<button class="thread" id="resume">Resume draft<small>Only in this tab</small></button>' : ''}${rows.map(c =>
     `<button class="thread" id="thread-${c.id}" data-chat="${c.id}" ${selected === c.id ? 'aria-current="true"' : ''}>
     <strong>${escape(c.title)}</strong><small>${escape(c.preview)}${drafts[c.id]?.text ? ' · Draft' : ''}</small></button>`
-  ).join('') || `<p class="muted">${chats.length ? 'No matching chats.' : 'No chats in your list.'}</p>`}`;
+  ).join('') || `<p class="muted">${visible.length ? 'No matching chats.' : 'No chats in your list.'}</p>`}`;
 }
 function environmentLabel(post) {
   const from = runs[post.previousRun], to = runs[post.run];
@@ -335,7 +352,7 @@ function renderTimeline(follow = false) {
   const unique = [...new Map(posts.map(p => [p.id, p])).values()];
   const markup = unique.map(postMarkup).join('');
   const html = markup ? `<div class="date">Today / Conversation</div>${markup}` :
-    `<p class="muted">${selected === 'new' ? 'Pick recipients, then send the first message.' : active() ? 'No messages yet.' : 'Select a chat or start a new one.'}</p>`;
+    `<p class="muted">${unavailableLink ? 'This thread is not available in your chat view. Return to Chats to see your conversations.' : selected === 'new' ? 'Pick recipients, then send the first message.' : active() ? 'No messages yet.' : 'Select a chat or start a new one.'}</p>`;
   const reading = $('reading');
   const template = document.createElement('template');
   template.innerHTML = html;
@@ -381,7 +398,7 @@ function renderRunContext() {
 function render(follow = true) {
   list();
   const chat = active(), enabled = Boolean(chat || selected === 'new');
-  $('title').textContent = chat?.title ?? (enabled ? 'New chat' : 'No chat selected');
+  $('title').textContent = chat?.title ?? (unavailableLink ? 'Thread unavailable' : enabled ? 'New chat' : 'No chat selected');
   $('subtitle').textContent = enabled ? `${members().length + 1} participants` : '';
   for (const id of ['participants','add','composer-wrap']) $(id).hidden = !enabled;
   for (const id of ['run','more']) $(id).hidden = !chat;
@@ -396,6 +413,7 @@ function render(follow = true) {
 function select(id) {
   if (selected) draft().position = timeline.scrollHeight - timeline.clientHeight - timeline.scrollTop;
   selected = id;
+  unavailableLink = false;
   persist();
   $('shell').classList.remove('browse');
   render();
@@ -521,40 +539,47 @@ function openRun(id, origin) {
 }
 $('run').onclick = () => openRun(active()?.run, $('run'));
 $('more').onclick = () => {
-  openDialog('Chat options', `<div class="stack"><button id="hide">Hide for me</button>
-    ${params.get('role') === 'operator' ? '<button id="diagnostics">View diagnostics</button>' : ''}</div>${done}`, $('more'), 'hide');
-  $('hide').onclick = showHide;
+  openDialog('Chat options', `<div class="stack"><button id="delete-thread">Delete thread…</button>
+    ${params.get('role') === 'operator' ? '<button id="diagnostics">View diagnostics</button>' : ''}</div>${done}`, $('more'), 'delete-thread');
+  $('delete-thread').onclick = showDelete;
   if ($('diagnostics')) $('diagnostics').onclick = () => {
     openDialog('Diagnostics · operator preview', `<p>Production would open an authorized run diagnostics surface. No traces or raw errors are included in this preview.</p>${done}`, $('more'), 'done');
     $('done').onclick = close;
   };
   $('done').onclick = close;
 };
-function showHide() {
+function showDelete() {
   const chat = active();
-  openDialog(`Hide ${chat.title} for you?`, `<p>Participants: You, ${escape(names(chat.members))}.</p>
-    <p>This clears your unsent draft and hides the chat from your list. Other participants keep the history. A new message from another participant brings it back.</p>
-    <p class="error" id="hide-error" role="alert"></p>
-    <div class="dialog-actions"><button class="outlined" id="cancel-hide">Cancel</button><button class="primary" id="confirm-hide">Hide for me</button></div>`, $('more'), 'cancel-hide');
-  $('cancel-hide').onclick = close;
-  $('confirm-hide').onclick = () => {
-    if (scenario === 'hide-fail' && !hideFailed) {
-      hideFailed = true;
-      $('hide-error').textContent = 'Could not hide this chat. Your draft is still here.';
-      $('confirm-hide').textContent = 'Retry hide';
+  openDialog(`Delete “${chat.title}” from your chats?`, `
+    <p>This removes the thread from your chat view and discards your unsent draft and attachments. New messages won’t bring it back or notify you about this thread.</p>
+    <p>Other participants keep their access and shared history. The service may retain records under existing access controls.</p>
+    <p class="error" id="delete-error" role="alert"></p>
+    <div class="dialog-actions"><button class="outlined" id="cancel-delete">Cancel</button><button class="destructive" id="confirm-delete">Delete thread</button></div>`, $('more'), 'cancel-delete');
+  $('cancel-delete').onclick = close;
+  $('confirm-delete').onclick = () => {
+    const remaining = visibleChats();
+    const index = remaining.indexOf(chat);
+    const updated = new Set([...deleted, chat.id]);
+    try {
+      if (scenario === 'delete-fail' && !deleteFailed) {
+        deleteFailed = true;
+        throw new Error('Simulated deletion rejection');
+      }
+      sessionStorage.setItem(deletionStorage, JSON.stringify([...updated]));
+    } catch {
+      $('delete-error').textContent = 'Couldn’t delete this thread. It’s still in your chats, and your draft is unchanged.';
+      $('confirm-delete').textContent = 'Retry delete';
       return;
     }
-    if (scenario === 'hide-race') { close(); announce('A new message kept this chat in your list. Your draft is unchanged.'); return; }
-    const index = chats.indexOf(chat);
-    chats = chats.filter(c => c !== chat);
+    deleted = updated;
     delete drafts[chat.id]; persist();
-    selected = chats[index]?.id ?? chats[index - 1]?.id ?? null;
+    selected = remaining[index + 1]?.id ?? remaining[index - 1]?.id ?? null;
     $('search').value = '';
     $('shell').classList.add('browse');
     render();
-    returnTo = $('back').getClientRects().length ? $('title') : $(`thread-${selected}`) ?? $('new');
+    returnTo = $(`thread-${selected}`) ?? $('new');
     close();
-    announce('Chat hidden for you.');
+    announce('Thread deleted from your chats.');
   };
 }
 async function addFiles(files) {
@@ -617,7 +642,7 @@ $('composer').onsubmit = e => {
     return;
   }
   if (selected === 'new') {
-    chats.unshift({id:`local-${++next}`, title:names(current.members), members:[...current.members], run:null, posts:[], preview:'New conversation'});
+    chats.unshift({id:`local-${crypto.randomUUID()}`, title:names(current.members), members:[...current.members], run:null, posts:[], preview:'New conversation'});
     delete drafts.new;
     selected = chats[0].id;
   }
@@ -685,7 +710,10 @@ $('reading').onclick = e => {
     }
   }
 };
+if (!selected && !unavailableLink) $('shell').classList.add('browse');
 render();
-if (params.has('focus')) $('message').focus();
+if (unavailableLink) $('title').focus();
+else if (selected && params.has('focus')) $('message').focus();
+if (incoming && !deleted.has(incoming.id)) announce('New message in your chats.');
 </script>
 </html>

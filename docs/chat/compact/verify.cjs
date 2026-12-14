@@ -1,6 +1,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const path = require('node:path');
+const { createHash } = require('node:crypto');
 const { pathToFileURL } = require('node:url');
 const { chromium } = require('playwright');
 
@@ -179,34 +180,74 @@ async function main() {
       assert.match(await page.locator('dialog').innerText(), /operator preview/);
       checks.push('Action-required disclosure and separate authorized diagnostics preview');
 
-      await visit('case=hide-fail');
+      await visit('case=delete-fail&activity=field');
+      assert.match(await page.locator('#notice').innerText(), /New message/);
+      assert.equal(await page.getByLabel('Transcript').getByText('Later fixture message', {exact:true}).isVisible(), true);
       await page.locator('#message').fill('Keep this draft');
-      const openHide = async () => { await button('Chat options').click(); await button('Hide for me').click(); };
-      await openHide();
-      assert.equal(await active(), 'cancel-hide');
+      await page.locator('#file').setInputFiles({name:'sample.png', mimeType:'image/png', buffer:pixel});
+      await button('Remove sample.png').waitFor();
+      const openDelete = async () => { await button('Chat options').click(); await button('Delete thread…').click(); };
+      await openDelete();
+      assert.equal(await active(), 'cancel-delete');
+      assert.match(await heading(), /Trail guide/);
+      assert.match(await page.locator('dialog').innerText(), /New messages won’t bring it back[\s\S]*Other participants keep their access and shared history[\s\S]*may retain records/);
+      await shot('delete-confirmation');
+      await button('Cancel').click();
+      await page.waitForFunction(() => document.activeElement.id === 'more');
+      await openDelete();
       await page.keyboard.press('Escape');
       await page.waitForFunction(() => document.activeElement.id === 'more');
       assert.equal(await page.locator('#message').inputValue(), 'Keep this draft');
-      await openHide();
-      await button('Hide for me').click();
-      assert.match(await page.locator('#hide-error').innerText(), /draft is still here/);
-      await shot('hide-failure');
-      await button('Retry hide').click();
+      await openDelete();
+      await button('Delete thread').click();
+      assert.match(await page.locator('#delete-error').innerText(), /still in your chats, and your draft is unchanged/);
+      await shot('delete-failure');
+      await button('Cancel').click();
+      assert.equal(await page.locator('#message').inputValue(), 'Keep this draft');
+      await button('Remove sample.png').waitFor();
+      await page.reload();
+      assert.equal(await page.locator('#message').inputValue(), 'Keep this draft');
+      await button('Remove sample.png').waitFor();
+      await openDelete();
+      await button('Delete thread').click();
+      await button('Retry delete').click();
       await page.waitForFunction(() => document.activeElement.id === 'thread-signs');
       assert.equal(await page.locator('#thread-field').count(), 0);
       if (width === 390) assert.equal(await page.locator('aside').isVisible(), true);
+      assert.match(await page.locator('#notice').innerText(), /Thread deleted from your chats/);
+      await shot('delete-success');
+      await page.reload();
+      assert.equal(await page.locator('#thread-field').count(), 0);
+      assert.equal(await page.locator('h1').innerText(), 'Wayfinding signs');
+      assert.equal(await page.locator('#notice').isVisible(), false);
+      await visit('case=delete-fail&activity=field&thread=field');
+      await page.waitForFunction(() => document.activeElement.id === 'title');
+      assert.equal(await page.locator('h1').innerText(), 'Thread unavailable');
+      assert.equal(await page.locator('#composer-wrap').isVisible(), false);
+      assert.equal(await page.getByText(/Trail guide|Later fixture message/).count(), 0);
+      await shot('delete-link');
+      const otherView = await browser.newPage({viewport});
+      await otherView.goto(page.url());
+      assert.equal(await otherView.locator('h1').innerText(), 'Trail guide');
+      assert.equal(await otherView.getByLabel('Transcript').getByText('Later fixture message', {exact:true}).isVisible(), true);
+      await otherView.close();
+
+      for (const [thread, title] of [['mara','Mara Vale'], ['signs','Wayfinding signs']]) {
+        await visit(`case=delete-types&thread=${thread}`);
+        await openDelete();
+        assert.ok((await heading()).includes(title));
+        await button('Delete thread').click();
+        assert.equal(await page.locator(`#thread-${thread}`).count(), 0);
+      }
       await visit('case=empty');
-      await openHide();
-      await button('Hide for me').click();
+      await openDelete();
+      await button('Delete thread').click();
       await page.waitForFunction(() => document.activeElement.id === 'new');
       assert.equal(await page.getByText('No chats in your list.').isVisible(), true);
-      await visit('case=hide-race');
-      await page.locator('#message').fill('Race draft');
-      await openHide();
-      await button('Hide for me').click();
-      assert.equal(await page.locator('#message').inputValue(), 'Race draft');
-      assert.match(await page.locator('#notice').innerText(), /new message kept this chat/);
-      checks.push('Personal hide Escape/focus, failure and retry, successor and last-chat empty state, newer-message draft protection');
+      await page.reload();
+      assert.equal(await page.getByText('No chats in your list.').isVisible(), true);
+      await shot('delete-empty');
+      checks.push('Personal Delete thread for group, direct human and direct agent; cancel/Escape and focus; failure keeps draft/image through reload; retry, successor and empty list; subsequent activity does not resurface or notify; old link unavailable; independent fixture view untouched');
 
       await visit('case=send-fail');
       await page.locator('#file').setInputFiles({name:'sample.png', mimeType:'image/png', buffer:pixel});
@@ -244,7 +285,8 @@ async function main() {
       await page.close();
     }
     assert.deepEqual(failures, []);
-    await fs.writeFile(path.join(output, 'results.json'), `${JSON.stringify({chromium:browser.version(),results},null,2)}\n`);
+    const prototypeSha256 = createHash('sha256').update(await fs.readFile(path.join(__dirname, 'index.html'))).digest('hex');
+    await fs.writeFile(path.join(output, 'results.json'), `${JSON.stringify({surface:'Standalone design prototype, not real app shell',prototypeSha256,chromium:browser.version(),results},null,2)}\n`);
   } finally { await browser.close(); }
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });
