@@ -8,12 +8,12 @@ Use the same bearer credential as chat detail. The service checks company and hu
 
 | Method and path | Response |
 | --- | --- |
-| `GET /replies` | `{ replies: ReplySnapshot[] }` with active turns and the most recent 50 terminal turns by creation time. |
+| `GET /replies` | `{ replies: ReplySnapshot[] }` with active turns and the most recent 50 terminal turns by latest finish time, with creation time for legacy turns. |
 | `GET /replies?promptPostId={id}` | All tracked replies to a specific post in this thread, including when the UI opens earlier history. An unknown post yields an empty list. |
 | `GET /replies/{turnId}/events?after={sequence}` | `{ snapshot, events, resetRequired, stale }`. The cursor is exclusive and defaults to zero. |
-| `GET /` (chat detail) | Canonical transcript, membership and the existing per-agent activity summary. |
+| `GET /` (chat detail) | Canonical transcript, membership, the legacy per-agent activity summary and `replySnapshots`. The latest page includes discovery snapshots. Each page also includes replies to its displayed prompts. |
 
-The browser can use ordinary short HTTP polling through the gateway. Open or reload the thread by loading detail and reply discovery. For a known active or otherwise visible turn, request events after the last applied sequence. Poll discovery periodically to find new turns. Cancel pending reads on chat switch or discard results whose thread ID no longer matches the selection. Servers without the reply endpoints can use chat detail polling and the design's “Waiting for updates” status.
+The shipped Chat view polls chat detail and replaces provisional text from its latest snapshot. Transcript posts and reply snapshots use the same database snapshot. A retry keeps its original turn ID and gets a new finish time when it ends, so reconnect or reload can recover an older retry that completed or stopped while the browser was offline. Opening earlier history also loads snapshots scoped to those prompts. Clients that consume events can use short HTTP polling through the gateway. For a known active or otherwise visible turn, request events after the last applied sequence. Poll discovery periodically to find new turns. Cancel pending reads on chat switch or discard results whose thread ID no longer matches the selection. Servers without the reply endpoints can use chat detail polling and the design's “Waiting for updates” status.
 
 A reply snapshot has `threadId`, `promptPostId`, `agentId`, `agentName`, `turnId`, `createdAt`, optional `originTurnId`, `attempt`, `sequence`, `state`, `partialText`, optional `finalPostId`, optional `failureCode`, `canCancel`, `canRetry`, and `legacyCompletion`. IDs are UUIDs. Use the thread, prompt, agent and turn IDs as the identity. Use the display name as a label. Initial attempt is 1 and initial sequence is 0. Sequence increases per turn even across attempts.
 
@@ -47,10 +47,28 @@ Background jobs keep their existing request-and-result path. The follow-up has i
 
 Runner publication is `POST /api/relay/conversations/{turnId}/reply` with the runner bearer credential and `{ leaseToken, revision, text }`. Text is the latest complete provisional answer, up to 16,000 UTF-16 code units. Runner revisions increase within a lease. An identical duplicate of the current revision succeeds without emitting another event. An older revision, conflicting duplicate, stale lease, or expired turn returns 409. A higher revision may skip unacknowledged revisions because every update is a complete checkpoint. The server emits an append when the text extends the previous checkpoint and a replacement otherwise.
 
-Local demo emits a deterministic partial before completion. Claude Code uses top-level assistant text deltas from [headless stream JSON](https://code.claude.com/docs/en/headless#stream-responses). The Codex exec adapter keeps existing account isolation and MCP settings and uses phase-marked public answer items at the granularity emitted by [Codex exec 0.177.4](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/exec/src/event_processor_with_jsonl_output.rs). A Codex turn with a single final item may proceed straight from working to completed. Token-level Codex deltas remain a follow-up. They are available on the [Codex app-server protocol](https://developers.openai.com/codex/app-server), which requires validating equivalent account configuration and tool isolation before replacing the exec path.
+Local demo emits a deterministic partial. Claude Code uses top-level assistant text deltas from [headless stream JSON](https://code.claude.com/docs/en/headless#stream-responses) and takes canonical content from the completed `result`. Its reader ignores nested-agent text, tool input and reasoning blocks.
+
+For a file-backed Codex profile on macOS or Linux, requested replies and public tool-result follow-ups start an ephemeral, read-only [Codex app-server stdio session](https://developers.openai.com/codex/app-server). The runner checks the returned approval and sandbox settings before sending the prompt. It correlates thread, turn and item IDs, forwards deltas only for an item explicitly marked `partial_answer` or `final_answer`, and uses the completed message for canonical text. Commentary and reasoning remain private. When an item has no known phase its completed text can still be used as the canonical answer. It has no provisional delivery.
+
+The app-server path uses a private Codex home with symlinks to the selected profile’s `auth.json` and credential locks, so file-based auth continues to use the same account and refresh writes. It does not load that account’s user config, rules, or skills. Studio’s scoped MCP and explicit queue tool approvals remain in force, with a no-network read-only sandbox, execution tools disabled, and no interactive approvals. Managed Codex requirements can still apply. Agent conversation routes currently select a runner and account profile. Neither conversation transport reads the Work routing profile’s model or effort overrides. Profiles without an explicit file-backed home and Windows profiles use the existing restricted exec path, whose public updates depend on item boundaries. No token-level claim is made for that fallback. The app-server path was verified with Codex CLI 0.177.4.
 
 ## Comparison and verification
 
 - GitHub main baseline [`2f1ce166aa4195aec9650985fad053fce6aec0e1`](https://github.com/plasne/ai-studio/commit/2f1ce166aa4195aec9650985fad053fce6aec0e1) uses snapshot polling. At this revision, browser `refreshChats` reads chat detail. `ConversationApi.UpdateAsync` writes the final post after a runner finishes. `ConversationJobs.QueueResultsAsync` queues a follow-up turn through the agent's route.
 - The running local service at `127.0.0.1:4317` returned healthy. The listening process's working directory identified its published assembly. The assembly informational version was `1.0.0+50c418c9bf6c087b124a1894732a4d6ea6149a66`. A read-only probe showed the served detail fields `chat`, `members`, `older`, `posts`, `replies`. The discovery route returned 404. The live `app.js` Git blob was `b0ff03ba82edd1c79ac6ee8a4337e0336a8ecb2f` vs. `0b7f0d1ab186ee63abfacef85b20eb5cb501fa84` on main. The version identifies the served backend assembly and the asset fingerprint identifies the served JavaScript independently.
 - With PostgreSQL available via `DATABASE_URL`, run `dotnet build Studio/Studio.csproj` and `dotnet run --project tests/AiStudio.Integration -- --chats-only`. The scenario starts fresh isolated schemas, runs live HTTP calls and a real built-in demo relay, and uses a fixture for GitHub results. [Chat integration scenario](../../tests/AiStudio.Integration/ChatScenario.cs)
+
+### Served browser verification
+
+Use an isolated server and PostgreSQL schema. Configure `STUDIO_LOCAL_RUNNER=1` and `STUDIO_LOCAL_PROFILES` with an authenticated Codex file-backed profile and an authenticated Claude profile. Preserve each account’s directory settings from the operator’s runner configuration. Run at the PR commit with an admin token in a local file, and make Playwright and its Chromium available.
+
+```sh
+export STUDIO_TEST_ORIGIN=http://127.0.0.1:4326
+export STUDIO_TEST_ADMIN_TOKEN_FILE=/path/to/local-test-token
+export STUDIO_TEST_CHAT_PROFILES=codex-profile-id,claude-profile-id
+node tests/browser/chat-live-providers.cjs
+node tests/browser/chat-live-providers.cjs --older-retry
+```
+
+The live check sends concurrent Chat messages, observes growing text in the DOM before completion, checks for one canonical post after reloading, stops a second response after its first partial, retries while offline, and checks the terminal replay cursor. It also asks each provider to fetch its chat UUID from the scoped `chat_list` tool. The older-retry mode uses a relay fixture with 51 newer terminal turns and checks canonical completion and the retained canceled partial with a Retry reply button. The browser test provisions its own company and disposable context checkout in the isolated environment.

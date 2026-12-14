@@ -33,20 +33,21 @@ internal static class ChatReplies
         """;
 
     public static async Task<object> ListAsync(NpgsqlConnection conn, Guid thread, string actor, Guid? prompt, CancellationToken ct)
-    {
-        // Always include active replies, even when their prompt is outside the transcript page.
-        var replies = await ManyAsync(conn, null, $"""
-            SELECT {SnapshotFields} {VisibleTurns} AND ($3::uuid IS NULL OR prompt.id=$3) AND (
-              $3::uuid IS NOT NULL OR t.status IN ('queued','running') OR t.id IN (
+        => new { replies = await SnapshotsAsync(conn, null, thread, actor, prompt is Guid id ? [id] : [], prompt is null, ct) };
+
+    public static Task<List<Dictionary<string, object?>>> SnapshotsAsync(NpgsqlConnection conn, NpgsqlTransaction? tx,
+        Guid thread, string actor, Guid[] prompts, bool discover, CancellationToken ct)
+        // Recent terminal activity includes an old turn whose retry finished while the browser was offline.
+        => ManyAsync(conn, tx, $"""
+            SELECT {SnapshotFields} {VisibleTurns} AND (
+              prompt.id=ANY($3::uuid[]) OR $4 AND (t.status IN ('queued','running') OR t.id IN (
                 SELECT recent.id FROM conversation_turns recent
                 WHERE recent.chat_thread_id=$1 AND (recent.chat_reply_requested OR recent.tool_job_id IS NOT NULL)
                   AND recent.status NOT IN ('queued','running')
-                ORDER BY recent.created_at DESC,recent.id DESC LIMIT 50
-              ))
+                ORDER BY COALESCE(recent.reply_finished_at,recent.created_at) DESC,recent.id DESC LIMIT 50
+              )))
             ORDER BY t.created_at,t.id
-            """, [thread, actor, prompt], ct);
-        return new { replies };
-    }
+            """, [thread, actor, prompts, discover], ct);
 
     public static async Task<object> ReplayAsync(NpgsqlConnection conn, Guid thread, Guid turn, string actor, string after, CancellationToken ct)
     {

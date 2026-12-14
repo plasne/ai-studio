@@ -7,9 +7,8 @@ namespace AiStudio.Relay;
 internal sealed class ConversationOutput(bool codex, Action<string> answer)
 {
     private const int MaxLine = 300_000;
-    private const int MaxPartial = 16_000;
     private readonly StringBuilder line = new();
-    private readonly StringBuilder partial = new();
+    private readonly PublicConversationText partial = new(answer);
     private bool skipLine;
     public string Result { get; private set; } = "";
 
@@ -49,7 +48,7 @@ internal sealed class ConversationOutput(bool codex, Action<string> answer)
                     String(item, "phase") is "partial_answer" or "final_answer")
                 {
                     partial.Clear();
-                    Append(String(item, "text"));
+                    partial.Append(String(item, "text"));
                 }
                 return;
             }
@@ -70,14 +69,25 @@ internal sealed class ConversationOutput(bool codex, Action<string> answer)
                     }
                     var delta = notification.Property("delta");
                     if (String(notification, "type") == "content_block_delta" && String(delta, "type") == "text_delta")
-                        Append(String(delta, "text"));
+                        partial.Append(String(delta, "text"));
                     break;
             }
         }
         catch (JsonException) { }
     }
 
-    private void Append(string? text)
+    private static string? String(JsonElement element, string field)
+        => element.Property(field) is { ValueKind: JsonValueKind.String } value ? value.GetString() : null;
+}
+
+internal sealed class PublicConversationText(Action<string> answer)
+{
+    private const int MaxPartial = 16_000;
+    private readonly StringBuilder partial = new();
+
+    public void Clear() => partial.Clear();
+
+    public void Append(string? text)
     {
         if (string.IsNullOrEmpty(text) || text.Contains('\0')) return;
         var length = Math.Min(text.Length, MaxPartial - partial.Length);
@@ -88,7 +98,4 @@ internal sealed class ConversationOutput(bool codex, Action<string> answer)
         if (!ConversationHarness.NoReply.StartsWith(value.Trim(), StringComparison.Ordinal))
             answer(value);
     }
-
-    private static string? String(JsonElement element, string field)
-        => element.Property(field) is { ValueKind: JsonValueKind.String } value ? value.GetString() : null;
 }
