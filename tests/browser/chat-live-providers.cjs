@@ -203,7 +203,7 @@ async function verifyOlderRetry(browser, company) {
     await finish(completedRetry, 'succeeded', 'Canonical older retry answer.');
     await context.setOffline(false);
     await open();
-    const canonical = page.getByText('Canonical older retry answer.', { exact: true });
+    const canonical = page.locator('[data-chat-post]').getByText('Canonical older retry answer.', { exact: true });
     await canonical.waitFor();
     assert.equal(await canonical.count(), 1);
     assert.equal(await completedRow.count(), 0);
