@@ -1,0 +1,8 @@
+PASS 1280px rail, selected stripe, heading focus, member expansion, timestamps and long URL wrapping
+823px available width, viewport { width: 1280, height: 900 }
+824px available width, viewport { width: 1280, height: 900 }
+PASS 823px single pane and 824px two panes at available Chat width
+PASS 390px single-pane pointer and keyboard navigation restores originating row focus
+PASS Composer cap, scrolling, Shift+Enter, synthetic IME and repeat guards, confirmed rejection and one successful POST
+PASS 320px reflow and legacy empty thread
+PASS Guest sign-in, empty list and New chat, distinguishable loading/failure, Retry
