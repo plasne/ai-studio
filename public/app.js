@@ -250,6 +250,8 @@ function render() {
     const searchFocused = search && focused === search;
     const chatFocused = focused?.id === 'chat-draft';
     const firstMessageFocused = focused?.closest('.chat-first-message');
+    const firstMessageContent = content.querySelector('.chat-first-content');
+    const firstMessageScroll = firstMessageContent?.scrollTop;
     const timeline = content.querySelector('.chat-timeline');
     const timelineTop = timeline?.getBoundingClientRect().top;
     const timelineScroll = timeline?.scrollTop ?? 0;
@@ -263,9 +265,10 @@ function render() {
     const firstMessageRoot = $('#chat-first-message');
     if (firstMessageRoot) {
       state.chats.firstMessage.mount(firstMessageRoot, state.chats.list);
-      if (firstMessageFocused && focused.isConnected) focused.focus({ preventScroll: true });
     }
     sizeChatLayout();
+    if (firstMessageContent?.isConnected) firstMessageContent.scrollTop = firstMessageScroll;
+    if (firstMessageFocused && focused.isConnected) focused.focus({ preventScroll: true });
     if (issueResetStatus.textContent && !content.querySelector('#issue-filters')) issueResetStatus.textContent = '';
     if (chatFocused) {
       const draft = $('#chat-draft');

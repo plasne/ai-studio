@@ -398,13 +398,16 @@ button.org-disclosure:hover {background:var(--paper)}
   .page-header:has(.actions) {flex-wrap:wrap}
 }
 
-.chat-first-message {padding:16px; display:grid; gap:12px; min-width:0; overflow-wrap:anywhere}
-.chat-first-message .chat-heading {padding:0; border:0}
-.chat-first-message .actions {flex-wrap:wrap}
+.chat-first-message {height:100%; display:grid; grid-template-rows:minmax(0,auto) auto auto; align-content:start; min-width:0; overflow-wrap:anywhere}
+.chat-first-content {overflow:auto; overscroll-behavior:contain; padding:16px}
+.chat-first-message .chat-heading {padding:0; margin-bottom:12px; border:0}
+.chat-first-notices {max-height:calc(.25 * var(--chat-viewport,100dvh)); overflow:auto; padding-inline:16px; overscroll-behavior:contain}
+.chat-first-actions {padding:8px 16px; border-top:1px solid var(--line)}
+.chat-first-actions button[type=submit] {margin-inline-start:auto}
 .chat-first-fields {display:grid; gap:12px; min-width:0; margin:0; padding:0; border:0}
 .chat-first-legend {font-weight:600; margin-bottom:8px}
 .chat-first-message p {margin:4px 0}
 .chat-first-message .assignment-picker {min-width:0; margin:8px 0}
 .chat-first-message .assignment-options {max-height:12rem; overflow:auto}
 .chat-first-message .chat-first-fields :is(input,textarea,select) {max-width:100%}
-#chat-first-message {min-height:0; overflow:auto; overscroll-behavior:contain}
+#chat-first-message {flex:1; min-height:0}

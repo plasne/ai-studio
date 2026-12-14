@@ -6,6 +6,8 @@ const { join } = require('node:path');
 const { chromium } = require('playwright');
 
 const origin = process.env.STUDIO_ORIGIN || 'http://127.0.0.1:44321';
+const zoomExtension = process.env.STUDIO_ZOOM_EXTENSION;
+const firstMessagePattern = '**/api/chats/*/first-message*';
 const call = async (path, body, token, method = body ? 'POST' : 'GET') => {
   const response = await fetch(origin + '/api' + path, {
     method,
@@ -16,6 +18,166 @@ const call = async (path, body, token, method = body ? 'POST' : 'GET') => {
   assert.ok(response.ok, `${path}: ${response.status} ${data.error ?? ''}`);
   return data;
 };
+
+async function clickVisibleSend(page, send, message) {
+  assert.ok(await message.evaluate(node => node === document.activeElement && node.scrollHeight > node.clientHeight));
+  const target = await send.evaluate(button => {
+    const rect = button.getBoundingClientRect();
+    const x = rect.left + rect.width / 2;
+    const y = rect.top + rect.height / 2;
+    return {
+      x, y, top: rect.top, bottom: rect.bottom, left: rect.left, right: rect.right,
+      width: innerWidth, height: innerHeight,
+      center: button.contains(document.elementFromPoint(x, y)),
+      lowerEdge: button.contains(document.elementFromPoint(x, rect.bottom - 2)),
+    };
+  });
+  assert.ok(target.top >= 0 && target.bottom <= target.height && target.left >= 0 &&
+    target.right <= target.width && target.center && target.lowerEdge, JSON.stringify(target));
+  await page.mouse.click(target.x, target.y);
+  return target;
+}
+
+async function checkShortViewport(page, repo, worker) {
+  const label = worker ? 'actual Chromium 200% zoom' : '640 × 406 CSS px';
+  const { id: company } = await call('/companies', { name: 'First message at ' + label });
+  await call('/companies/' + company + '/context-repository', { path: repo });
+  const path = '/chats/' + company;
+  const people = ['Jo', 'Alex', 'Casey', 'Dee', 'Robin'];
+  const jo = await call(path + '/people', { name: people[0] });
+  for (const name of people.slice(1)) await call(path + '/people', { name });
+  await page.addInitScript(id => localStorage.setItem('ai-studio-company', id), company);
+  await page.goto(origin + '/#inbox');
+  if (worker) {
+    const zoom = await worker.evaluate(async target => {
+      const [tab] = await chrome.tabs.query({ url: target + '/*' });
+      await chrome.tabs.setZoom(tab.id, 2);
+      return chrome.tabs.getZoom(tab.id);
+    }, origin);
+    assert.equal(zoom, 2);
+  }
+  await page.waitForFunction(() => innerWidth === 640 && innerHeight === 406);
+  const newChat = page.getByRole('button', { name: '+ New chat', exact: true });
+  const message = page.getByRole('textbox', { name: 'Message' });
+  const selected = page.locator('.chat-list-item[aria-current=true]');
+  const lines = Array.from({ length: 11 }, (_, index) => 'Line ' + (index + 1)).join('\n');
+  const openDraft = async title => {
+    await newChat.click();
+    for (const name of people) await page.getByRole('checkbox', { name: name + ' · Person' }).check();
+    await page.getByRole('textbox', { name: 'Chat name (optional)' }).fill(title);
+    await message.fill(lines);
+    assert.equal(await page.getByRole('group', { name: 'People', exact: true }).getByRole('checkbox', { checked: true }).count(), 5);
+  };
+
+  await openDraft('Short first chat');
+  await message.evaluate(node => node.setSelectionRange(6, 10));
+  const draftScroll = () => message.evaluate(node => ({
+    top: node.closest('.chat-first-content').scrollTop,
+    selection: [node.selectionStart, node.selectionEnd],
+    focused: node === document.activeElement,
+  }));
+  const scrollBefore = await draftScroll();
+  const oldFormParent = await page.locator('#chat-first-message').elementHandle();
+  await call(path, { title: 'Polling metadata change', people: [jo.person.id] });
+  await page.waitForFunction(root => !root.isConnected, oldFormParent);
+  assert.deepEqual(await draftScroll(), scrollBefore);
+  assert.equal((await call(path)).threads.length, 1);
+
+  let posts = 0;
+  let lookups = 0;
+  let delivery;
+  let outgoing;
+  await page.route(firstMessagePattern, async route => {
+    if (route.request().method() === 'GET') {
+      lookups++;
+      return lookups === 1 ? route.abort() : route.continue();
+    }
+    posts++;
+    outgoing = route.request().postDataJSON();
+    if (posts === 2) return route.fulfill({ status: 400, json: { error: 'Fixture rejection.' } });
+    const response = await route.fetch();
+    assert.ok(response.ok());
+    ({ delivery } = await response.json());
+    return posts === 3 ? route.abort() : route.fulfill({ response });
+  });
+
+  const verifyDelivery = async body => {
+    await page.locator('.chat-post').getByText(body, { exact: true }).waitFor();
+    assert.equal(await selected.getAttribute('data-value'), delivery.id);
+    const thread = await call(path + '/' + delivery.id);
+    assert.equal(thread.members.length, 6);
+    assert.deepEqual(thread.posts.map(post => [post.id, post.body]), [[delivery.postId, body]]);
+  };
+  const bounds = await clickVisibleSend(page, page.getByRole('button', { name: 'Send', exact: true }), message);
+  await verifyDelivery(lines);
+  assert.equal(posts, 1);
+  assert.equal((await call(path)).threads.length, 2);
+
+  const threadPath = path + '/' + delivery.id;
+  const timeline = page.getByRole('region', { name: 'Chat messages' });
+  const participants = page.locator('.chat-members');
+  await participants.locator('summary').press('Space');
+  assert.ok(await participants.evaluate(node => node.open));
+  for (let index = 1; index <= 12; index++) {
+    await call(threadPath, { body: 'History entry ' + index + ' with wrapping text '.repeat(8) }, jo.token);
+  }
+  await timeline.getByText(/^History entry 12 /).waitFor({ state: 'attached' });
+  const scrollState = () => timeline.evaluate(node => {
+    const top = node.getBoundingClientRect().top;
+    const post = [...node.querySelectorAll('[data-post-id]')].find(article => article.getBoundingClientRect().bottom > top);
+    return { id: post?.dataset.postId, offset: post?.getBoundingClientRect().top - top };
+  });
+  await timeline.focus();
+  await timeline.evaluate(node => node.scrollTop = 380);
+  const anchor = await scrollState();
+  assert.ok(anchor.id);
+  await call(threadPath, { body: 'Incoming while reading ' + 'wrapping text '.repeat(35) }, jo.token);
+  await timeline.getByText(/^Incoming while reading /).waitFor({ state: 'attached' });
+  const current = await scrollState();
+  assert.equal(current.id, anchor.id);
+  assert.ok(Math.abs(current.offset - anchor.offset) <= 2, JSON.stringify({ anchor, current }));
+  assert.ok(await timeline.evaluate(node => node === document.activeElement));
+  assert.ok(await participants.evaluate(node => node.open));
+  await timeline.evaluate(node => node.scrollTop = node.scrollHeight);
+  await call(threadPath, { body: 'Incoming while following' }, jo.token);
+  await timeline.getByText('Incoming while following', { exact: true }).waitFor({ state: 'attached' });
+  assert.ok(await timeline.evaluate(node => node.scrollHeight - node.clientHeight - node.scrollTop <= 2));
+  const reply = lines + '\nExisting thread';
+  const countBeforeReply = (await call(threadPath)).posts.length;
+  await message.fill(reply);
+  const replyBounds = await clickVisibleSend(page, page.getByRole('button', { name: 'Send', exact: true }), message);
+  await timeline.locator('[data-post-id]').getByText(reply, { exact: true }).waitFor({ state: 'attached' });
+  const afterReply = await call(threadPath);
+  assert.equal(afterReply.posts.length, countBeforeReply + 1);
+  assert.equal(afterReply.posts.filter(post => post.body === reply).length, 1);
+  await page.getByRole('button', { name: '‹ Chats' }).click();
+
+  await openDraft('Short recovery chat');
+  await clickVisibleSend(page, page.getByRole('button', { name: 'Send', exact: true }), message);
+  await page.getByRole('alert').filter({ hasText: 'Fixture rejection.' }).waitFor();
+  assert.equal(await message.inputValue(), lines);
+  assert.ok(await message.isEditable());
+  assert.ok(await message.evaluate(node => node === document.activeElement));
+  assert.equal((await call(path)).threads.length, 2);
+  const rejectedOperation = outgoing.operationId;
+  const edited = lines + '\nEdited after rejection';
+  await message.fill(edited);
+  await clickVisibleSend(page, page.getByRole('button', { name: 'Send', exact: true }), message);
+  await page.getByText('Delivery unconfirmed.', { exact: false }).waitFor();
+  assert.notEqual(outgoing.operationId, rejectedOperation);
+  await page.reload();
+  await page.getByRole('button', { name: /Resume draft.*Short recovery chat/ }).click();
+  const retry = page.getByRole('button', { name: 'Retry delivery', exact: true });
+  assert.ok(await retry.evaluate(button => button === document.activeElement));
+  assert.equal(await message.inputValue(), edited);
+  await retry.press('Enter');
+  await verifyDelivery(edited);
+  assert.equal(posts, 3);
+  assert.equal(lookups, 2);
+  assert.equal((await call(path)).threads.length, 3);
+  console.log(`PASS ${label}: Send y=${bounds.top}–${bounds.bottom} with center and lower edge hit targets, one raw click and one canonical post, polling retained focused draft, rejection and lost-acknowledgment recovery.`);
+  console.log(`PASS ${label}: expanded participants, preserved transcript anchor, bottom-follow, existing-thread Send y=${replyBounds.top}–${replyBounds.bottom} and one canonical reply.`);
+}
 
 (async () => {
   const repo = await mkdtemp(join(tmpdir(), 'studio-first-message-company-'));
@@ -72,7 +234,7 @@ const call = async (path, body, token, method = body ? 'POST' : 'GET') => {
       await page.getByRole('button', { name: /Resume draft.*Jo/ }).click();
       assert.equal(await message.inputValue(), 'One first message');
 
-      const pattern = '**/api/chats/*/first-message*';
+      const pattern = firstMessagePattern;
       let posts = 0;
       let lookups = 0;
       let failedOperation;
@@ -142,19 +304,27 @@ const call = async (path, body, token, method = body ? 'POST' : 'GET') => {
       await page.getByRole('checkbox', { name: 'Jo · Person' }).check();
       await page.getByRole('group', { name: 'Agents', exact: true }).getByRole('checkbox', { name: 'Editor · Agent · ' + editor.id }).check();
       await page.getByRole('group', { name: 'Agents', exact: true }).getByRole('checkbox', { name: 'Editor · Agent · ' + secondEditor.id }).check();
-      await message.fill('@Editor Please review.');
+      const repeated = '@Editor Please review. @Editor Please reply.';
+      await message.fill(repeated);
       assert.ok(await submit.isDisabled());
-      await page.getByLabel('Choose identity for @Editor').selectOption(editor.id);
+      const identity = page.getByLabel('Choose identity for @Editor');
+      assert.equal(await identity.count(), 1);
+      await page.getByText('Applies to all 2 occurrences of @Editor.').waitFor();
+      await identity.selectOption(editor.id);
       assert.ok(await submit.isEnabled());
       await page.getByText('Requested replies · Editor · Agent · ' + editor.id, { exact: true }).waitFor();
       await call('/runners/' + editor.runner, undefined, undefined, 'DELETE');
       await submit.click();
       await page.getByRole('button', { name: 'Confirm and send' }).waitFor();
-      assert.equal(await message.inputValue(), '@Editor Please review.');
+      assert.equal(await message.inputValue(), repeated);
       await page.getByText('Editor · Agent · ' + editor.id + ' · Reply unavailable', { exact: true }).waitFor();
       assert.equal((await call(path)).threads.length, 2);
-      await page.getByRole('button', { name: 'Confirm and send' }).click();
-      await page.locator('.chat-post').getByText('@Editor Please review.', { exact: true }).waitFor();
+      await page.getByRole('button', { name: 'Back', exact: true }).click();
+      await page.getByRole('button', { name: /Resume draft.*Jo.*Editor.*Editor/ }).click();
+      const confirm = page.getByRole('button', { name: 'Confirm and send' });
+      assert.ok(await confirm.evaluate(button => button === document.activeElement));
+      await confirm.press('Enter');
+      await page.locator('.chat-post').getByText(repeated, { exact: true }).waitFor();
       const confirmed = await call(path + '/' + await selected.getAttribute('data-value'));
       assert.equal(confirmed.members.length, 4);
       assert.equal(confirmed.posts.length, 1);
@@ -162,6 +332,25 @@ const call = async (path, body, token, method = body ? 'POST' : 'GET') => {
       assert.deepEqual(errors, []);
       console.log(`PASS ${width}px: empty and populated entry, pending draft reload, rejection, lost acknowledgment, first-post uniqueness, composer focus, duplicate identities and availability confirmation.`);
       await page.close();
+    }
+    const short = await browser.newPage({ viewport: { width: 640, height: 406 } });
+    await checkShortViewport(short, repo);
+    if (zoomExtension) {
+      const zoomBrowser = await chromium.launchPersistentContext('', {
+        executablePath: process.env.STUDIO_CHROMIUM || chromium.executablePath(),
+        args: ['--disable-extensions-except=' + zoomExtension, '--load-extension=' + zoomExtension],
+        viewport: null,
+      });
+      try {
+        const worker = zoomBrowser.serviceWorkers()[0] ?? await zoomBrowser.waitForEvent('serviceworker', { timeout: 10000 });
+        const page = zoomBrowser.pages()[0];
+        const cdp = await zoomBrowser.newCDPSession(page);
+        const { windowId } = await cdp.send('Browser.getWindowForTarget');
+        await cdp.send('Browser.setWindowBounds', { windowId, bounds: { width: 1280, height: 900 } });
+        await checkShortViewport(page, repo, worker);
+      } finally {
+        await zoomBrowser.close();
+      }
     }
   } finally {
     await browser.close();
