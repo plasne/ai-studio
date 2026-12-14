@@ -1405,10 +1405,12 @@ async function pollAccountSignIn(id) {
   }
 }
 
+const awaitingFirstConnection = 'Awaiting first connection';
+
 function renderRunners({ runners }) {
   const list = runners.length ? `<ul class="list">${runners.map((runner) => row(runner.name,
-    runner.lastSeen ? `${(runner.profiles ?? []).length} profiles <span aria-hidden="true">·</span> Last seen ${escape(time(runner.lastSeen))}` : 'Awaiting first connection',
-    badge(runnerOnline(runner) ? 'online' : 'offline'), 'open-runner', runner.id)).join('')}</ul>`
+    runner.lastSeen ? `${(runner.profiles ?? []).length} profiles <span aria-hidden="true">·</span> Last seen ${escape(time(runner.lastSeen))}` : awaitingFirstConnection,
+    runner.lastSeen ? badge(runnerOnline(runner) ? 'online' : 'offline') : '', 'open-runner', runner.id)).join('')}</ul>`
     : empty('No runners connected', 'The built-in runner connects automatically. Register another computer to use its harnesses and accounts.', button('Register runner', 'new-runner', '', 'primary'), '⊞');
   const sync = state.sync;
   const syncPanel = sync?.enabled ? panel('Peer sync', `<div class="sync-detail">
@@ -1880,7 +1882,9 @@ function openRunner(id) {
   if (!runner) throw new Error('This runner is no longer available.');
   state.detail = null;
   openDialog(runner.name, `
-    <div class="actions">${badge(runnerOnline(runner) ? 'online' : 'offline')} ${runner.lastSeen ? `<span class="muted">Last seen ${escape(time(runner.lastSeen))}</span>` : ''}</div>
+    <div class="actions">${runner.lastSeen
+      ? `${badge(runnerOnline(runner) ? 'online' : 'offline')} <span class="muted">Last seen ${escape(time(runner.lastSeen))}</span>`
+      : `<span class="muted">${awaitingFirstConnection}</span>`}</div>
     <div class="detail-section"><h3>Harness and account profiles</h3>
       ${runner.profiles?.length ? `<ul class="list">${runner.profiles.map((profile) => row(profile.id, [profile.harness, profile.account].filter(Boolean).map(escape).join(' · '))).join('')}</ul>` : '<p class="muted">No profiles advertised yet.</p>'}
     </div>
