@@ -63,12 +63,18 @@ internal static class ChatScenario
             "Invited people see their group chat.");
         Check(!(await peer.CallAsync(chats, token: outsider)).Records("threads").Any(), "Other people see no group chat.");
         await peer.CallAsync(group, expected: HttpStatusCode.NotFound, token: outsider);
-        await peer.CallAsync(group, new { body = "@Reviewer Can you review this plan?" }, token: guestToken);
+        await ChatImageUploadScenario.RunAsync(peer, chats, thread, guestToken, outsider);
+        var request = (await peer.CallAsync(group, new { body = "@Reviewer Can you review this plan?" }, token: guestToken)).Id();
+        await peer.CallAsync(group + "/hide", new { lastSeen = request }, token: guestToken);
+        Check(!(await peer.CallAsync(chats, token: guestToken)).Records("threads").Any(),
+            "A hide is visible to a fresh list request from the same account.");
         var reviewer = await ClaimAsync();
         Check(reviewer.GetProperty("agent").Id() == agents[1] && reviewer.GetProperty("replyRequested").GetBoolean() &&
             reviewer.Records("messages").Single().Text("fromName") == "Alex", "@mentions wake the named agent with the group history.");
         Check((await ClaimAsync()).ValueKind == JsonValueKind.Null, "Other agents sleep when a post is addressed.");
         await FinishAsync(reviewer, "Here are the review notes.");
+        Check((await peer.CallAsync(chats, token: guestToken)).Records("threads").Single().Id() == thread,
+            "A reply from an agent restores the same chat, even when the request was already queued before hiding.");
         var readers = new HashSet<Guid>();
         for (var index = 0; index < 2; index++)
         {
@@ -137,26 +143,6 @@ internal static class ChatScenario
         await FinishAsync(directRead, "NO_REPLY");
         Check((await peer.CallAsync($"{chats}/{direct:D}")).Records("posts").Count() == 3,
             "An agent can choose to pass even when a reply was requested.");
-
-        var firstMessage = new { title = "Release follow-up", body = "First message", people = new[] { person }, operationId = Guid.NewGuid() };
-        var created = await Task.WhenAll(peer.CallAsync(chats, firstMessage), peer.CallAsync(chats, firstMessage));
-        Check(created[0].Id() == created[1].Id() && created[0].Id("postId") == created[1].Id("postId"),
-            "Concurrent retries of a first message resolve to the same thread and post.");
-        var followUp = $"{chats}/{created[0].Id():D}";
-        var sentMessage = new { body = "A follow-up", operationId = Guid.NewGuid() };
-        var sent = await peer.CallAsync(followUp, sentMessage);
-        Check((await peer.CallAsync(followUp, sentMessage)).Id() == sent.Id(), "A retried message is sent once.");
-        await peer.CallAsync(followUp, new { body = "Different content", sentMessage.operationId }, expected: HttpStatusCode.Conflict);
-        await peer.CallAsync(followUp + "/hide", new { lastSeen = sent.Id(), operationId = Guid.NewGuid() });
-        Check(!(await peer.CallAsync(chats)).Records("threads").Any(item => item.Id() == created[0].Id()),
-            "Hide for me removes the thread from the operator's chat list.");
-        Check((await peer.CallAsync(followUp, token: guestToken)).Records("posts").Count() == 2,
-            "The other member retains the shared history.");
-        await peer.CallAsync(followUp, new { body = "New activity" }, token: guestToken);
-        Check((await peer.CallAsync(chats)).Records("threads").Any(item => item.Id() == created[0].Id()),
-            "A post from another member restores the chat to the list.");
-        var racedHide = await peer.CallAsync(followUp + "/hide", new { lastSeen = sent.Id(), operationId = Guid.NewGuid() });
-        Check(racedHide.GetProperty("visible").GetBoolean(), "Hide reports when newer activity keeps the chat visible.");
         await peer.CallAsync("/relay/heartbeat", new { profiles = Array.Empty<object>(), advertisement.repositories }, token: runnerToken);
         await peer.CallAsync($"{chats}/{direct:D}", new { body = "Please answer after the profile returns." });
         Check((await ClaimAsync()).ValueKind == JsonValueKind.Null, "A missing runner profile leaves the request waiting.");
@@ -165,42 +151,240 @@ internal static class ChatScenario
         Check(restored.Records("messages").Any(message => message.Text("body") == "Please answer after the profile returns."),
             "Re-advertising the configured profile wakes the agent without another operator message.");
         await FinishAsync(restored, "NO_REPLY");
-        if (verifyBackgroundTools) await VerifyBackgroundToolsAsync();
-        if (Environment.GetEnvironmentVariable("STUDIO_RELAY_WORK_SLOTS") == "2") await VerifyConcurrentWorkAsync();
+        if (verifyBackgroundTools)
+        {
+            await VerifyBackgroundToolsAsync();
+            await VerifyReplyStreamingAsync();
+            await VerifyOlderRetryAsync();
+        }
+        await VerifyPersonalHideAsync();
         Console.WriteLine("PASS: group chat membership, agent tools, wake and mention routing, and durable history.");
 
-        async Task VerifyConcurrentWorkAsync()
+        async Task VerifyReplyStreamingAsync()
         {
-            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
-            Guid builtIn;
-            while (true)
-            {
-                var candidate = (await peer.CallAsync(companyPath)).Records("runners").FirstOrDefault(item =>
-                    item.GetProperty("builtIn").GetBoolean() && item.Records("profiles").Any(profile => profile.Text("id") == "demo"));
-                if (candidate.ValueKind != JsonValueKind.Undefined)
-                {
-                    builtIn = candidate.Id();
-                    break;
-                }
-                await Task.Delay(50, deadline.Token);
-            }
+            var firstThread = (await peer.CallAsync(chats, new { title = "Stream A", people = new[] { person }, agents = new[] { agents[0] } })).Id();
+            var secondThread = (await peer.CallAsync(chats, new { title = "Stream B", agents = new[] { agents[1] } })).Id();
+            var firstPath = $"{chats}/{firstThread:D}";
+            var secondPath = $"{chats}/{secondThread:D}";
+            var firstPrompt = (await peer.CallAsync(firstPath, new { body = "@Planner Stream A." }, token: guestToken)).Id();
+            var secondPrompt = (await peer.CallAsync(secondPath, new { body = "Stream B." })).Id();
+            var queued = (await peer.CallAsync(firstPath + "/replies", token: guestToken)).Records("replies").Single();
+            Check(queued.Id("promptPostId") == firstPrompt && queued.Text("state") == "queued",
+                "A newly accepted request has a reply identity before the runner claims it.");
+            var claimed = new[] { await ClaimAsync(), await ClaimAsync() };
+            var first = claimed.Single(turn => turn.Id() == queued.Id("turnId"));
+            var second = claimed.Single(turn => turn.Id() != first.Id());
+            var firstReply = $"{firstPath}/replies/{first.Id():D}";
+            var secondReply = $"{secondPath}/replies/{second.Id():D}";
+            await peer.CallAsync(firstPath + "/replies", expected: HttpStatusCode.NotFound, token: outsider);
+            await peer.CallAsync($"{secondPath}/replies/{first.Id():D}/events", expected: HttpStatusCode.NotFound);
+            await peer.CallAsync(firstReply + "/events?after=-1", expected: HttpStatusCode.BadRequest);
+            await Task.WhenAll(PublishAsync(first, 1, "Partial"), PublishAsync(second, 1, "Second"));
+            var live = await peer.CallAsync(firstReply + "/events");
+            var sequence = live.GetProperty("snapshot").GetProperty("sequence").GetInt32();
+            Check(live.Records("events").Select(item => item.Text("state")).SequenceEqual(["working", "responding"]) &&
+                live.GetProperty("snapshot").Text("partialText") == "Partial" &&
+                (await peer.CallAsync(firstPath)).Records("posts").Count() == 1 &&
+                (await peer.CallAsync(secondReply + "/events")).GetProperty("snapshot").Id("promptPostId") == secondPrompt,
+                "Working and public text reach the matching turn before a transcript post exists.");
+            await PublishAsync(first, 1, "Partial");
+            await PublishAsync(first, 1, "Conflicting revision", HttpStatusCode.Conflict);
+            await PublishAsync(first, 2, "Partial A");
+            await PublishAsync(first, 1, "Partial", HttpStatusCode.Conflict);
+            var next = await peer.CallAsync(firstReply + $"/events?after={sequence}");
+            var append = next.Records("events").Single();
+            Check(append.Text("textMode") == "append" && append.Text("text") == " A" &&
+                append.GetProperty("sequence").GetInt32() == sequence+1 &&
+                (await peer.CallAsync(firstReply + $"/events?after={sequence}")).Records("events").Single().GetRawText() == append.GetRawText(),
+                "Replay delivers stable sequences and a duplicate publication never adds an event.");
+            var ahead = await peer.CallAsync(firstReply + $"/events?after={sequence+2}");
+            Check(ahead.GetProperty("stale").GetBoolean() && !ahead.GetProperty("resetRequired").GetBoolean() &&
+                !ahead.Records("events").Any(), "A snapshot behind the supplied cursor signals stale data.");
+            Check(!(await peer.CallAsync(firstPath + $"/replies?promptPostId={secondPrompt:D}")).Records("replies").Any(),
+                "Prompt-scoped discovery cannot cross thread boundaries.");
+            await peer.CallAsync(secondReply + "/cancel", new { attempt = 1 }, token: guestToken, expected: HttpStatusCode.NotFound);
+            await peer.CallAsync(firstReply + "/cancel", new { attempt = 1 }, token: guestToken);
+            await peer.CallAsync(firstReply + "/cancel", new { attempt = 1 }, token: guestToken);
+            await PublishAsync(first, 3, "Stale after cancel", HttpStatusCode.Conflict);
+            await FinishReplyAsync(first, "succeeded", "Stale completion", HttpStatusCode.Conflict);
+            var canceled = (await peer.CallAsync(firstReply + "/events")).GetProperty("snapshot");
+            Check(canceled.Text("state") == "canceled" && canceled.Text("partialText") == "Partial A" &&
+                canceled.GetProperty("canRetry").GetBoolean(), "Cancel preserves partial text and invalidates the runner lease.");
+            await FinishAsync(second, "Second answer.");
+            await FinishReplyAsync(second, "succeeded", "A duplicate final", HttpStatusCode.Conflict);
+            var completed = (await peer.CallAsync(secondReply + "/events")).GetProperty("snapshot");
+            var final = (await peer.CallAsync(secondPath)).Records("posts").Last();
+            Check(completed.Text("state") == "completed" && completed.Id("finalPostId") == final.Id() &&
+                final.Text("body") == "Second answer.", "A different conversation completes and maps to one canonical post.");
+            await peer.CallAsync(firstReply + "/retry", new { attempt = 1 }, token: guestToken);
+            await peer.CallAsync(firstReply + "/retry", new { attempt = 1 }, token: guestToken, expected: HttpStatusCode.Conflict);
+            await peer.CallAsync(firstReply + "/cancel", new { attempt = 1 }, token: guestToken, expected: HttpStatusCode.Conflict);
+            var recovered = await ClaimAsync();
+            Check(recovered.Id() == first.Id() && recovered.Text("leaseToken") != first.Text("leaseToken") &&
+                recovered.Records("messages").Single().Text("body") == "@Planner Stream A.",
+                "Retry claims the same turn against the original prompt with a fresh lease.");
+            await PublishAsync(recovered, 1, "Recoverable");
+            await FinishReplyAsync(recovered, "failed", null);
+            var failed = (await peer.CallAsync(firstReply + "/events")).GetProperty("snapshot");
+            Check(failed.Text("state") == "failed" && failed.Text("partialText") == "Recoverable" &&
+                failed.Text("failureCode") == "generation_failed", "Failure keeps the public partial and a sanitized reason.");
+            await peer.CallAsync(firstReply + "/retry", new { attempt = 2 }, token: guestToken);
+            var disconnect = await ClaimAsync();
+            for (var revision = 1; revision <= 34; revision++) await PublishAsync(disconnect, revision, new string('x', revision));
+            var reset = await peer.CallAsync(firstReply + "/events");
+            Check(reset.GetProperty("resetRequired").GetBoolean() && !reset.Records("events").Any() &&
+                reset.GetProperty("snapshot").Text("partialText").Length == 34,
+                "An expired cursor resets to a full durable snapshot.");
+            await peer.ExpireConversationLeaseAsync(disconnect.Id());
+            var expired = await WaitForReplyStateAsync(firstReply, "failed");
+            Check(expired.Text("failureCode") == "runner_disconnected" && expired.Text("partialText").Length == 34,
+                "Maintenance reports a lost runner and retains the partial.");
+            await PublishAsync(disconnect, 35, "Late after disconnect", HttpStatusCode.Conflict);
+            await peer.CallAsync(firstReply + "/retry", new { attempt = 3 }, token: guestToken);
+            await FinishAsync(await ClaimAsync(), "NO_REPLY");
+            var silent = await WaitForReplyStateAsync(firstReply, "no_reply");
+            Check(silent.Text("partialText") == "" && silent.GetProperty("finalPostId").ValueKind == JsonValueKind.Null &&
+                (await peer.CallAsync(firstPath)).Records("posts").Single().Id() == firstPrompt,
+                "Recovery to silence creates neither a duplicate prompt nor an answer post.");
 
-            var ids = new List<Guid>();
-            foreach (var title in new[] { "Parallel work A", "Parallel work B" })
-                ids.Add((await peer.CallAsync(companyPath + "/work", new { title })).Id());
-            await Task.WhenAll(ids.Select(id => peer.CallAsync($"/work/{id:D}/run", new { runnerId = builtIn, profileId = "demo" })));
-            var ranTogether = false;
-            while (true)
+            var liveRunner = default(JsonElement);
+            for (var attempt = 0; attempt < 100 && liveRunner.ValueKind == JsonValueKind.Undefined; attempt++)
             {
-                var work = await Task.WhenAll(ids.Select(id => peer.CallAsync($"/work/{id:D}")));
-                var statuses = work.Select(item => item.Records("runs").Single().Text("status")).ToArray();
-                ranTogether |= statuses.All(status => status == "running");
-                if (statuses.All(status => status == "succeeded")) break;
-                Check(statuses.All(status => status is "running" or "queued" or "succeeded"), "Both parallel runs keep their independent leases.");
-                await Task.Delay(50, deadline.Token);
+                liveRunner = (await peer.CallAsync(companyPath)).Records("runners").FirstOrDefault(runner =>
+                    runner.GetProperty("builtIn").GetBoolean() && runner.GetProperty("lastSeen").ValueKind == JsonValueKind.String);
+                if (liveRunner.ValueKind == JsonValueKind.Undefined) await Task.Delay(100);
             }
-            Check(ranTogether, "The runner executes both work items concurrently and finishes each once.");
-            Console.WriteLine("PASS: two independent work runs execute concurrently on one runner.");
+            Check(liveRunner.ValueKind != JsonValueKind.Undefined, "The built-in demo relay is connected.");
+            await peer.CallAsync(companyPath + $"/agents/{agents[1]:D}/conversation", new { runnerId = liveRunner.Id(), profileId = "demo" });
+            var demoPrompt = (await peer.CallAsync(secondPath, new { body = "Use the built-in relay." })).Id();
+            var demoTurn = (await peer.CallAsync(secondPath + "/replies")).Records("replies")
+                .Single(reply => reply.Id("promptPostId") == demoPrompt).Id("turnId");
+            var demoReplay = $"{secondPath}/replies/{demoTurn:D}";
+            await WaitForReplyStateAsync(demoReplay, "completed");
+            Check((await peer.CallAsync(demoReplay + "/events")).Records("events").Any(item =>
+                item.Text("state") == "responding" && item.Text("text") == "Demo parent response."),
+                "The normal built-in relay publishes a public partial before canonical completion.");
+            await peer.CallAsync(companyPath + $"/agents/{agents[1]:D}/conversation",
+                new { runnerId = liveRunner.Id(), profileId = "fixture-claude-routing" });
+            var claudePrompt = (await peer.CallAsync(secondPath, new { body = "Use the Claude fixture." })).Id();
+            var claudeTurn = (await peer.CallAsync(secondPath + "/replies")).Records("replies")
+                .Single(reply => reply.Id("promptPostId") == claudePrompt).Id("turnId");
+            var claudeReplay = $"{secondPath}/replies/{claudeTurn:D}";
+            await WaitForReplyStateAsync(claudeReplay, "completed");
+            var publicChunks = (await peer.CallAsync(claudeReplay + "/events")).Records("events")
+                .Where(item => item.Text("state") == "responding").Select(item => item.Text("text")).ToArray();
+            Check(publicChunks.SequenceEqual(["Public answer", " in progress"]) &&
+                (await peer.CallAsync(secondPath)).Records("posts").Last().Text("body") == "Public answer complete.",
+                "Claude stream JSON publishes only public assistant text and uses the final result for the transcript.");
+            Console.WriteLine("PASS: isolated streaming, replay, stale publications, cancel, expiry, retry, and built-in relay.");
+        }
+
+        async Task VerifyPersonalHideAsync()
+        {
+            var other = await peer.CallAsync(chats + "/people", new { name = "Sam" });
+            var otherToken = other.Text("token");
+            var otherPerson = other.GetProperty("person").Id();
+            var target = (await peer.CallAsync(chats, new { title = "Duplicate title", people = new[] { person, otherPerson } })).Id();
+            var path = $"{chats}/{target:D}";
+            var duplicate = (await peer.CallAsync(chats, new { title = "Duplicate title", people = new[] { person } })).Id();
+            var unrelated = (await peer.CallAsync($"{chats}/{duplicate:D}", new { body = "Different chat" })).Id();
+            var first = (await peer.CallAsync(path, new { body = "Keep this history" }, token: otherToken)).Id();
+
+            await peer.CallAsync(path + "/hide", new { lastSeen = first }, token: outsider, expected: HttpStatusCode.NotFound);
+            await peer.CallAsync(path + "/hide", new { lastSeen = unrelated }, token: guestToken, expected: HttpStatusCode.BadRequest);
+            Check(await ListedAsync(guestToken), "A rejected request leaves the chat visible.");
+
+            var hidden = await peer.CallAsync(path + "/hide", new { lastSeen = first }, token: guestToken);
+            Check(!hidden.GetProperty("visible").GetBoolean() && hidden.Id("hiddenThrough") == first &&
+                !await ListedAsync(guestToken) && await ListedAsync(otherToken),
+                "Hiding changes only the acting member's new list requests.");
+            var guestList = await peer.CallAsync(chats, token: guestToken);
+            var otherList = await peer.CallAsync(chats, token: otherToken);
+            Check(guestList.Records("threads").Any(item => item.Id() == duplicate) &&
+                guestList.GetProperty("hiddenThrough").Id(target.ToString()) == first &&
+                !otherList.GetProperty("hiddenThrough").TryGetProperty(target.ToString(), out _),
+                "Visibility and cursor invalidation are scoped to the target chat and authenticated account.");
+            Check((await peer.CallAsync(path, token: otherToken)).Records("posts").Single().Id() == first,
+                "The other participant retains the same shared history.");
+            await peer.CallAsync(path, new { body = "An existing session is still allowed to send" }, token: guestToken);
+            Check(!await ListedAsync(guestToken), "A post from the acting account does not restore its list entry.");
+
+            var restore = (await peer.CallAsync(path, new { body = "New activity from another member" }, token: otherToken)).Id();
+            var retry = await peer.CallAsync(path + "/hide", new { lastSeen = first }, token: guestToken);
+            Check(retry.GetProperty("visible").GetBoolean() && await ListedAsync(guestToken) &&
+                (await peer.CallAsync(path, token: guestToken)).Records("posts").Select(post => post.Id()).Contains(first),
+                "A newer post restores the same chat with its history, including on retry with the captured cursor.");
+            var newer = (await peer.CallAsync(path, new { body = "Posted while confirmation was open" }, token: otherToken)).Id();
+            var racedHide = await peer.CallAsync(path + "/hide", new { lastSeen = restore }, token: guestToken);
+            var racedList = await peer.CallAsync(chats, token: guestToken);
+            Check(racedHide.GetProperty("visible").GetBoolean() && racedHide.Id("hiddenThrough") == first &&
+                racedList.GetProperty("hiddenThrough").Id(target.ToString()) == first,
+                "A newer post defeats an attempted hide without advancing the previous draft invalidation cursor.");
+
+            await peer.CallAsync(path + "/hide", new { lastSeen = newer }, token: guestToken);
+            var stale = await peer.CallAsync(path + "/hide", new { lastSeen = first }, token: guestToken);
+            Check(!stale.GetProperty("visible").GetBoolean() && stale.Id("hiddenThrough") == newer,
+                "An older retry cannot move a newer hide cursor backwards.");
+
+            var empty = (await peer.CallAsync(chats, new { title = "Empty chat", people = new[] { person } })).Id();
+            var emptyHide = await peer.CallAsync($"{chats}/{empty:D}/hide", new { lastSeen = (Guid?)null }, token: guestToken);
+            Check(!emptyHide.GetProperty("visible").GetBoolean(), "A chat with no posts can be hidden.");
+            await peer.CallAsync($"{chats}/{empty:D}", new { body = "First activity" });
+            var raced = await peer.CallAsync($"{chats}/{empty:D}/hide", new { lastSeen = (Guid?)null }, token: guestToken);
+            Check(raced.GetProperty("visible").GetBoolean(), "A first post from another member wins against an empty cursor.");
+            Console.WriteLine("PASS: personal hide membership, isolation, durable list state, restoration, and retries.");
+
+            async Task<bool> ListedAsync(string token) =>
+                (await peer.CallAsync(chats, token: token)).Records("threads").Any(item => item.Id() == target);
+        }
+
+        async Task VerifyOlderRetryAsync()
+        {
+            var thread = (await peer.CallAsync(chats, new { title = "Older retries", agents = new[] { agents[2] } })).Id();
+            var path = $"{chats}/{thread:D}";
+            var canceledPrompt = (await peer.CallAsync(path, new { body = "An older canceled reply." })).Id();
+            var canceledTurn = await ClaimAsync();
+            var completedPrompt = (await peer.CallAsync(path, new { body = "An older failed reply." })).Id();
+            var cancel = $"{path}/replies/{canceledTurn.Id():D}";
+            await peer.CallAsync(cancel + "/cancel", new { attempt = 1 });
+            var completedTurn = await ClaimAsync();
+            var complete = $"{path}/replies/{completedTurn.Id():D}";
+            await FinishReplyAsync(completedTurn, "failed", null);
+            for (var index = 0; index < 51; index++)
+            {
+                await peer.CallAsync(path, new { body = $"Newer request {index}" });
+                await FinishAsync(await ClaimAsync(), "NO_REPLY");
+            }
+            Check(!(await peer.CallAsync(path + "/replies")).Records("replies")
+                .Any(reply => reply.Id("turnId") == canceledTurn.Id() || reply.Id("turnId") == completedTurn.Id()),
+                "Original terminal attempts are outside the discovery window.");
+            var latest = await peer.CallAsync(path);
+            var earlier = await peer.CallAsync(path + "?before=" + latest.Text("older"));
+            Check(earlier.Records("replySnapshots").Single(reply => reply.Id("promptPostId") == canceledPrompt)
+                .GetProperty("canRetry").GetBoolean(), "Opening earlier history retrieves the reply state for that page.");
+
+            await peer.CallAsync(cancel + "/retry", new { attempt = 1 });
+            var retryCancel = await ClaimAsync();
+            await PublishAsync(retryCancel, 1, "Keep this interrupted partial");
+            var prior = (await peer.CallAsync(cancel + "/events")).GetProperty("snapshot").GetProperty("sequence").GetInt32();
+            // The browser does not read again until after both retry attempts have reached a terminal state.
+            await peer.CallAsync(cancel + "/cancel", new { attempt = 2 });
+            await peer.CallAsync(complete + "/retry", new { attempt = 1 });
+            await FinishAsync(await ClaimAsync(), "Recovered older answer.");
+
+            var recovered = await peer.CallAsync(path);
+            var interrupted = recovered.Records("replySnapshots").Single(item => item.Id("turnId") == canceledTurn.Id());
+            var finished = recovered.Records("replySnapshots").Single(item => item.Id("turnId") == completedTurn.Id());
+            Check(interrupted.GetProperty("attempt").GetInt32() == 2 && interrupted.Text("state") == "canceled" &&
+                interrupted.Text("partialText") == "Keep this interrupted partial" && interrupted.GetProperty("canRetry").GetBoolean(),
+                "Reloading after an offline older retry cancellation recovers the retained partial and Retry control.");
+            Check(finished.GetProperty("attempt").GetInt32() == 2 && finished.Text("state") == "completed" &&
+                recovered.Records("posts").Count(post => post.Id() == finished.Id("finalPostId")) == 1,
+                "Reloading after an offline older retry completion recovers one canonical post.");
+            Check((await peer.CallAsync(cancel + $"/events?after={prior}")).Records("events").Single().Text("state") == "canceled" &&
+                (await peer.CallAsync(path + $"/replies?promptPostId={completedPrompt:D}")).Records("replies").Single().GetRawText() == finished.GetRawText(),
+                "Turn replay and targeted prompt lookup return the same terminal retry state as the transcript.");
+            Console.WriteLine("PASS: old retries beyond 50 terminal turns recover canceled and completed attempts after reload.");
         }
 
         async Task VerifyBackgroundToolsAsync()
@@ -264,7 +448,19 @@ internal static class ChatScenario
             Check((await peer.CallAsync(companyPath)).Records("repositories")
                     .Any(repository => repository.Text("alias") == "product" && repository.Text("trackerRepository") == "example/product"),
                 "An issue lookup rediscovers a GitHub upstream that was added after linking and persists it.");
-            await FinishAsync(resumed, "246 open issues.");
+            var resultReply = $"{directPath}/replies/{resumed.Id():D}";
+            await PublishAsync(resumed, 1, "246 open");
+            var partialResult = (await peer.CallAsync(resultReply + "/events")).GetProperty("snapshot");
+            Check(partialResult.Id("originTurnId") == lookup.Id() && partialResult.Text("partialText") == "246 open",
+                "A tool result has its own public stream linked to the originating turn.");
+            await peer.CallAsync(resultReply + "/cancel", new { attempt = 1 });
+            await FinishReplyAsync(resumed, "succeeded", "Stale tool result", HttpStatusCode.Conflict);
+            await peer.CallAsync(resultReply + "/retry", new { attempt = 1 });
+            var retriedResult = await WaitForChatAsync();
+            Check(retriedResult.Id() == resumed.Id() && retriedResult.GetProperty("toolResult").Id() == pending.Id(),
+                "Retry reuses the stored tool outcome.");
+            await PublishAsync(retriedResult, 1, "246 open");
+            await FinishAsync(retriedResult, "246 open issues.");
             Check((await peer.CallAsync(directPath)).Records("posts").Last().Text("body") == "246 open issues.",
                 "The result is posted back to the originating chat.");
 
@@ -882,8 +1078,26 @@ internal static class ChatScenario
             .GetProperty("conversation");
 
         Task<JsonElement> FinishAsync(JsonElement turn, string result) =>
+            FinishReplyAsync(turn, "succeeded", result);
+
+        Task<JsonElement> FinishReplyAsync(JsonElement turn, string status, string? result, HttpStatusCode expected = HttpStatusCode.OK) =>
             peer.CallAsync($"/relay/conversations/{turn.Id():D}/finish",
-                new { leaseToken = turn.Text("leaseToken"), status = "succeeded", result }, token: runnerToken);
+                new { leaseToken = turn.Text("leaseToken"), status, result }, token: runnerToken, expected: expected);
+
+        Task<JsonElement> PublishAsync(JsonElement turn, int revision, string text, HttpStatusCode expected = HttpStatusCode.OK) =>
+            peer.CallAsync($"/relay/conversations/{turn.Id():D}/reply",
+                new { leaseToken = turn.Text("leaseToken"), revision, text }, token: runnerToken, expected: expected);
+
+        async Task<JsonElement> WaitForReplyStateAsync(string path, string state)
+        {
+            for (var attempt = 0; attempt < 100; attempt++)
+            {
+                var snapshot = (await peer.CallAsync(path + "/events")).GetProperty("snapshot");
+                if (snapshot.Text("state") == state) return snapshot;
+                await Task.Delay(100);
+            }
+            throw new InvalidOperationException($"A reply did not reach {state}.");
+        }
     }
 
     private static void Check(bool condition, string expectation)

@@ -1,0 +1,255 @@
+// Run against an isolated served build with the configured live runner profiles loaded.
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { execFileSync } = require('node:child_process');
+const { chromium } = require('playwright');
+
+const origin = process.env.STUDIO_TEST_ORIGIN;
+const token = fs.readFileSync(process.env.STUDIO_TEST_ADMIN_TOKEN_FILE, 'utf8').trim();
+const profiles = process.env.STUDIO_TEST_CHAT_PROFILES?.split(',') ?? [];
+assert(origin, 'Supply the isolated server origin.');
+
+async function api(path, body, credential = token) {
+  const response = await fetch(origin + '/api' + path, {
+    method: body ? 'POST' : 'GET',
+    headers: { Authorization: `Bearer ${credential}`, 'Content-Type': 'application/json' },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const result = await response.json();
+  assert(response.ok, `${path}: HTTP ${response.status} ${result.error ?? ''}`);
+  return result;
+}
+
+async function waitFor(check, label, timeout = 240_000) {
+  const until = Date.now() + timeout;
+  while (Date.now() < until) {
+    const result = await check();
+    if (result) return result;
+    await new Promise(resolve => setTimeout(resolve, 125));
+  }
+  assert.fail(label);
+}
+
+async function provision(company, profile, name) {
+  const companyPath = `/companies/${company}`;
+  const chats = `/chats/${company}`;
+  const runner = await waitFor(async () => (await api(companyPath)).runners
+    .find(item => item.profiles.some(candidate => candidate.id === profile)),
+  `${name}: selected profile not advertised`, 30_000);
+  const { id: agent } = await api(companyPath + '/agents', { name, teamIds: [], roleIds: [] });
+  await api(`${companyPath}/agents/${agent}/conversation`, { runnerId: runner.id, profileId: profile });
+  const title = `${name} live provider ${Date.now()}`;
+  const { id: thread } = await api(chats, { title, agents: [agent] });
+  return { name, title, thread, path: `${chats}/${thread}` };
+}
+
+async function openChat(context, company, title) {
+  await context.addInitScript(({ company, token }) => {
+    localStorage.setItem('ai-studio-company', company);
+    sessionStorage.setItem('ai-studio-token', token);
+  }, { company, token });
+  const page = await context.newPage();
+  return {
+    page,
+    open: async () => {
+      await page.goto(origin + '/#inbox');
+      await page.getByRole('button', { name: new RegExp(title) }).click();
+      await page.locator('#chat-draft').waitFor();
+    },
+  };
+}
+
+async function run(browser, target, company) {
+  const { name, title, path, thread } = target;
+  const context = await browser.newContext();
+  try {
+    const { page, open } = await openChat(context, company, title);
+    await open();
+
+    const send = async body => {
+      await page.locator('#chat-draft').fill(body);
+      await page.getByRole('button', { name: 'Send', exact: true }).click();
+      const reply = await waitFor(async () => {
+        const detail = await api(path);
+        const prompt = detail.posts.find(post => post.body === body);
+        return detail.replySnapshots.find(item => item.promptPostId === prompt?.id);
+      }, `${name}: prompt did not route`);
+      assert.equal(reply.threadId, thread);
+      return reply;
+    };
+    const longPrompt = 'Write one final answer of 24 numbered short paragraphs explaining how tree rings record climate. Use only ordinary text. Do not narrate your progress or use any tools.';
+    const reply = await send(longPrompt);
+    const row = page.locator(`[data-chat-reply="${reply.turnId}"]`);
+    const replay = `${path}/replies/${reply.turnId}/events`;
+    const grow = async (element, turnId, previous = '') => waitFor(async () => {
+      const text = await element.locator('p').textContent({ timeout: 150 }).catch(() => '');
+      if (text.length > previous.length && text.startsWith(previous) &&
+          await element.getByRole('status').textContent() === 'Responding') return text;
+      const state = (await api(`${path}/replies/${turnId}/events`)).snapshot.state;
+      assert(!['failed', 'completed', 'no_reply'].includes(state), `${name}: ${state} before the browser showed growing text`);
+      return false;
+    }, `${name}: no growing reply in the browser`);
+    const first = await grow(row, reply.turnId);
+    const second = await grow(row, reply.turnId, first);
+    assert.equal(await row.count(), 1);
+    assert.equal((await api(path)).posts.filter(post => post.kind === 'agent').length, 0);
+    console.log(`${name} observed growing DOM ${first.length} -> ${second.length} characters before completion`);
+
+    const completed = await waitFor(async () => {
+      const read = await api(replay);
+      assert.notEqual(read.snapshot.state, 'failed', `${name}: completion failed`);
+      return read.snapshot.state === 'completed' && read.snapshot;
+    }, `${name}: did not complete`);
+    const canonical = page.locator(`[data-chat-post="${completed.finalPostId}"]`);
+    await canonical.waitFor();
+    assert.equal(await canonical.count(), 1);
+    assert.equal(await row.count(), 0);
+    assert.equal((await api(path)).posts.filter(post => post.kind === 'agent').length, 1);
+    await open();
+    await canonical.waitFor();
+    assert.equal(await canonical.count(), 1);
+    console.log(`${name} canonical DOM=1 before and after reload`);
+
+    const stopped = await send('Write a single final answer with 32 numbered paragraphs about planting fruit trees. Use ordinary text and do not use tools.');
+    const stoppedRow = page.locator(`[data-chat-reply="${stopped.turnId}"]`);
+    const stoppedReplay = `${path}/replies/${stopped.turnId}/events`;
+    const partial = await grow(stoppedRow, stopped.turnId);
+    await stoppedRow.getByRole('button', { name: 'Stop reply' }).click();
+    await stoppedRow.getByRole('status').filter({ hasText: 'Canceled' }).waitFor();
+    const canceled = (await api(stoppedReplay)).snapshot;
+    assert.equal(canceled.state, 'canceled');
+    assert(canceled.partialText.startsWith(partial));
+    assert.equal(await stoppedRow.locator('p').textContent(), canceled.partialText);
+
+    await stoppedRow.getByRole('button', { name: 'Retry reply' }).click();
+    await waitFor(async () => (await api(stoppedReplay)).snapshot.attempt === canceled.attempt + 1,
+      `${name}: retry did not increment attempt`);
+    await context.setOffline(true);
+    const recovered = await waitFor(async () => {
+      const read = await api(stoppedReplay);
+      assert.notEqual(read.snapshot.state, 'failed', `${name}: retry failed`);
+      return read.snapshot.state === 'completed' && read.snapshot;
+    }, `${name}: retry did not complete while browser was offline`);
+    await context.setOffline(false);
+    await open();
+    const recoveredPost = page.locator(`[data-chat-post="${recovered.finalPostId}"]`);
+    await recoveredPost.waitFor();
+    assert.equal(await recoveredPost.count(), 1);
+    assert.equal(await stoppedRow.count(), 0);
+    const snapshot = await api(stoppedReplay);
+    const repeat = await api(stoppedReplay + `?after=${snapshot.snapshot.sequence}`);
+    assert.deepEqual(repeat.events, []);
+    assert.equal(repeat.snapshot.finalPostId, recovered.finalPostId);
+    assert.equal((await api(path)).posts.filter(post => post.kind === 'agent').length, 2);
+    console.log(`${name} Stop retained ${canceled.partialText.length} characters, offline retry reached attempt ${recovered.attempt}, replay after sequence ${recovered.sequence} was empty, canonical DOM=1`);
+
+    const toolReply = await send('Call the AI Studio chat_list tool now. Return the exact UUID of the only chat you can access, without a preamble. Use the ID from the tool.');
+    const toolPost = await waitFor(async () => {
+      const detail = await api(path);
+      const snapshot = detail.replySnapshots.find(item => item.turnId === toolReply.turnId);
+      assert.notEqual(snapshot.state, 'failed', `${name}: MCP turn failed`);
+      return detail.posts.find(post => post.id === snapshot.finalPostId);
+    }, `${name}: MCP turn did not finish`);
+    assert(toolPost.body.includes(thread), `${name}: reply did not contain the thread ID supplied only by the tool`);
+    await page.locator(`[data-chat-post="${toolPost.id}"]`).waitFor();
+    console.log(`${name} returned the correct chat_list result in its originating conversation`);
+  } finally {
+    await context.close();
+  }
+}
+
+async function verifyOlderRetry(browser, company) {
+  const companyPath = `/companies/${company}`;
+  const { id: runner, token: runnerToken } = await api(companyPath + '/runners', { name: 'Browser replay fixture' });
+  const profileId = 'browser-replay';
+  const relay = (path, body) => api('/relay' + path, body, runnerToken);
+  await relay('/heartbeat', { profiles: [{ id: profileId, harness: 'demo', account: 'Browser fixture' }], repositories: [] });
+  const { id: agent } = await api(companyPath + '/agents', { name: 'Older replay fixture', teamIds: [], roleIds: [] });
+  await api(`${companyPath}/agents/${agent}/conversation`, { runnerId: runner, profileId });
+  const chats = `/chats/${company}`;
+  const title = 'Older retry browser verification';
+  const { id: thread } = await api(chats, { title, agents: [agent] });
+  const threadPath = `${chats}/${thread}`;
+  const claim = async () => (await relay('/claim', {})).conversation;
+  const finish = (turn, status, result) => relay(`/conversations/${turn.id}/finish`, { leaseToken: turn.leaseToken, status, result });
+  const create = async body => {
+    await api(threadPath, { body });
+    return claim();
+  };
+  const stop = turn => api(`${threadPath}/replies/${turn.id}/cancel`, { attempt: 2 });
+  const completeTurn = await create('Original older prompt for success');
+  await finish(completeTurn, 'failed');
+  const canceledTurn = await create('Original older prompt for cancellation');
+  await finish(canceledTurn, 'failed');
+  for (let index = 0; index < 51; index++) {
+    await finish(await create(`Newer prompt ${index}`), 'succeeded', 'NO_REPLY');
+  }
+  assert(!(await api(threadPath + '/replies')).replies.some(item => item.turnId === canceledTurn.id || item.turnId === completeTurn.id));
+
+  const context = await browser.newContext();
+  try {
+    const { page, open } = await openChat(context, company, title);
+    await open();
+    await page.getByRole('button', { name: 'Earlier messages' }).click();
+    const completedRow = page.locator(`[data-chat-reply="${completeTurn.id}"]`);
+    const canceledRow = page.locator(`[data-chat-reply="${canceledTurn.id}"]`);
+    await completedRow.getByRole('button', { name: 'Retry reply' }).click();
+    const completedRetry = await waitFor(claim, "Older success retry was not queued");
+    assert.equal(completedRetry.id, completeTurn.id);
+    await completedRow.getByRole('status').filter({ hasText: 'Working' }).waitFor();
+    await context.setOffline(true);
+    await finish(completedRetry, 'succeeded', 'Canonical older retry answer.');
+    await context.setOffline(false);
+    await open();
+    const canonical = page.locator('[data-chat-post]').getByText('Canonical older retry answer.', { exact: true });
+    await canonical.waitFor();
+    assert.equal(await canonical.count(), 1);
+    assert.equal(await completedRow.count(), 0);
+
+    const earlier = page.getByRole('button', { name: 'Earlier messages', exact: true });
+    await waitFor(async () => await canceledRow.isVisible() || await earlier.isVisible(),
+      'Older reply history did not restore');
+    if (!await canceledRow.isVisible()) await earlier.click();
+    await canceledRow.getByRole('button', { name: 'Retry reply' }).click();
+    const canceledRetry = await waitFor(claim, "Older cancellation retry was not queued");
+    assert.equal(canceledRetry.id, canceledTurn.id);
+    await relay(`/conversations/${canceledRetry.id}/reply`, { leaseToken: canceledRetry.leaseToken, revision: 1, text: 'Retained older partial.' });
+    await canceledRow.getByText('Retained older partial.').waitFor();
+    await context.setOffline(true);
+    await stop(canceledRetry);
+    await context.setOffline(false);
+    await open();
+    await canceledRow.getByRole('button', { name: 'Retry reply' }).waitFor();
+    assert.equal(await canceledRow.getAttribute('data-reply-attempt'), '2');
+    assert.equal(await canceledRow.locator('p').textContent(), 'Retained older partial.');
+    assert.equal(await canceledRow.getByRole('status').textContent(), 'Canceled');
+    console.log('Older retry DOM recovered one canonical post and a retained canceled partial with Retry after two offline reloads');
+  } finally {
+    await context.close();
+  }
+}
+
+(async () => {
+  const { id: company } = await api('/companies', { name: 'Chat live provider verification' });
+  const checkout = fs.mkdtempSync(path.join(os.tmpdir(), 'studio-chat-live-context-'));
+  execFileSync('git', ['init', '-q', checkout]);
+  execFileSync('git', ['-C', checkout, '-c', 'user.name=AI Studio Test', '-c', 'user.email=test@example.invalid',
+    '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', 'commit', '-qm', 'Test context', '--allow-empty']);
+  await api(`/companies/${company}/context-repository`, { path: checkout });
+  const browser = await chromium.launch({ executablePath: process.env.STUDIO_TEST_CHROMIUM });
+  try {
+    if (process.argv.includes('--older-retry')) {
+      await verifyOlderRetry(browser, company);
+      return;
+    }
+    assert.equal(profiles.length, 2, 'Supply the selected Codex,Claude profile IDs.');
+    const targets = [await provision(company, profiles[0], 'Codex'), await provision(company, profiles[1], 'Claude')];
+    const results = await Promise.allSettled(targets.map(target => run(browser, target, company)));
+    for (const result of results) if (result.status === 'rejected') console.error(result.reason);
+    if (results.some(result => result.status === 'rejected')) process.exitCode = 1;
+  } finally {
+    await browser.close();
+  }
+})().catch(error => { console.error(error); process.exitCode = 1; });

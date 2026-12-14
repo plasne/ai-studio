@@ -88,7 +88,7 @@ app.Use(async (context, next) =>
     var response = context.Response;
     response.Headers["X-Content-Type-Options"] = "nosniff";
     response.Headers["Referrer-Policy"] = "no-referrer";
-    response.Headers["Content-Security-Policy"] = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'";
+    response.Headers["Content-Security-Policy"] = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'";
     try
     {
         await next(context);
@@ -307,7 +307,7 @@ app.Map("/api/{**remainder}", async (HttpContext http) =>
 
 await app.StartAsync();
 var stop = app.Lifetime.ApplicationStopping;
-var tasks = new List<Task> { wake.ListenAsync(stop), MaintainAsync(studio, watchers, cluster, stop), conversationJobs.RunAsync(cluster, stop), prWatches.RunAsync(cluster, stop) };
+var tasks = new List<Task> { wake.ListenAsync(stop), MaintainAsync(studio, watchers, database, cluster, stop), conversationJobs.RunAsync(cluster, stop), prWatches.RunAsync(cluster, stop) };
 if (Env("STUDIO_LOCAL_RUNNER", "1") != "0")
     tasks.Add(RunLocalWorkersAsync(database, cluster, localOrigin, profilePath, stop));
 if (Uri.TryCreate(Environment.GetEnvironmentVariable("STUDIO_GATEWAY_URL"), UriKind.Absolute, out var gateway))
@@ -394,14 +394,15 @@ static void OpenWindow(string url)
     using var process = Process.Start(command);
 }
 
-static async Task MaintainAsync(StudioApi studio, ActivityWatchers watchers, Cluster cluster, CancellationToken ct)
+static async Task MaintainAsync(StudioApi studio, ActivityWatchers watchers, NpgsqlDataSource database, Cluster cluster, CancellationToken ct)
 {
     using var timer = new PeriodicTimer(TimeSpan.FromSeconds(2));
     while (await timer.WaitForNextTickAsync(ct))
     {
-        if (!cluster.IsLeader) continue;
         try
         {
+            await ChatImageUploads.ExpireAsync(database, ct);
+            if (!cluster.IsLeader) continue;
             await cluster.WriteAsync(async () =>
             {
                 await studio.MaintainAsync(ct);

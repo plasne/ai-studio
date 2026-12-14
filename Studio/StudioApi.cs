@@ -385,8 +385,10 @@ internal sealed class StudioApi(NpgsqlDataSource database, IWorkTracker workTrac
         await using var tx = await conn.BeginTransactionAsync(ct);
         await ExecuteAsync(conn, tx, """
             UPDATE conversation_turns
-            SET status=CASE WHEN tool_job_id IS NOT NULL AND tool_attempts<3 THEN 'queued' ELSE 'failed' END,
-                error='Conversation connection expired.',lease_token=NULL,lease_until=NULL
+            SET status=CASE WHEN chat_thread_id IS NULL AND tool_job_id IS NOT NULL AND tool_attempts<3
+                  THEN 'queued' ELSE 'failed' END,
+                error='Conversation connection expired.',lease_token=NULL,lease_until=NULL,
+                reply_failure=CASE WHEN chat_thread_id IS NOT NULL THEN 'runner_disconnected' END
             WHERE status='running' AND lease_until<now()
             """, [], ct);
         var expired = await ManyAsync(conn, tx, """

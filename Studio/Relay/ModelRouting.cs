@@ -71,7 +71,7 @@ internal static class ModelRouting
     };
 
     internal static async Task<HarnessOutcome> ExecuteAsync(RelayConfig config, string profileId, JsonElement? preference,
-        bool conversation, Func<ProviderProfile, Action<string>?, Task<HarnessOutcome>> execute, CancellationToken ct)
+        bool conversation, Func<ProviderProfile, Action<string>?, Task<HarnessOutcome>> execute, CancellationToken ct, bool requiresImages = false)
     {
         if (!config.RoutingProfiles.TryGetValue(profileId, out var route))
         {
@@ -92,7 +92,7 @@ internal static class ModelRouting
         {
             ct.ThrowIfCancellationRequested();
             var account = config.Profiles[entry.AccountId];
-            if (conversation && !ConversationHarness.Supports(account.Harness)) continue;
+            if ((conversation && !ConversationHarness.Supports(account.Harness)) || (requiresImages && !account.NativeChatImages)) continue;
             if (limitedAccounts.Contains(account.Id)) continue;
             var scope = Scope(account);
             var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();

@@ -27,7 +27,21 @@ if (chatsOnly) await first.ConfigureChatTrackerAsync();
 await first.StartAsync(testProviderPath: chatsOnly ? first.TestProviderPath : null);
 if (chatsOnly)
 {
+    await FirstMessageScenario.RunAsync(first);
+    await ChatImageDeliveryScenario.RunAsync(first);
     await ChatScenario.RunAsync(first, verifyBackgroundTools: true);
+    if (Environment.GetEnvironmentVariable("STUDIO_TEST_IMAGE_BROWSER") == "1")
+    {
+        var browser = new ProcessStartInfo("node", [Path.Combine(projectRoot, "tests", "chat-images.cjs")])
+            { UseShellExecute = false, WorkingDirectory = projectRoot };
+        browser.Environment["STUDIO_ORIGIN"] = first.Origin;
+        browser.Environment["STUDIO_TEST_TOKEN"] = adminToken;
+        browser.Environment["STUDIO_TEST_ASSEMBLY"] = appAssembly;
+        using var process = Process.Start(browser) ?? throw new InvalidOperationException("Could not launch image browser test.");
+        await process.WaitForExitAsync();
+        Check(process.ExitCode == 0, "Chat image browser verification failed.");
+    }
+
     return;
 }
 if (activitiesOnly)
@@ -39,6 +53,7 @@ if (activitiesOnly)
 
 var initialMaster = await first.CallAsync("/sync");
 Check(initialMaster.Text("role") == "master", "First node starts as master.");
+await FirstMessageScenario.RunAsync(first);
 await ChatScenario.RunAsync(first);
 var companyId = (await first.CallAsync("/companies", new { name = "Sync verification" })).Id();
 var companyPath = $"/companies/{companyId}";
@@ -360,6 +375,7 @@ try
         return state.Text("masterOrigin").StartsWith(gatewayOrigin + "/peers/", StringComparison.Ordinal) &&
             master.Records("work").Any(item => item.Id() == gatewayDraft.Id()) ? master : default;
     });
+    var gatewayImage = await ChatImageUploadScenario.VerifyGatewayAsync(first, second, gatewayOrigin);
     await VerifyConversationAsync(second, companyPath, roleId, "Can the follower answer through the gateway?",
         expectedWorkCount: (await second.CallAsync(companyPath)).Records("work").Count());
     var movedThroughGateway = await first.CallAsync("/sync/promote", new { });
@@ -373,6 +389,14 @@ try
         var body = await response.Content.ReadFromJsonAsync<JsonElement>();
         return body.Id("nodeId") == initialMaster.Id("nodeId") ? body : default;
     });
+    var recoveredImage = await first.CallAsync(gatewayImage.Path, new
+    {
+        id = gatewayImage.Image, threadId = gatewayImage.Thread, offset = 8_000_000
+    }, origin: gatewayOrigin, token: gatewayImage.Token);
+    Check(recoveredImage.GetProperty("byteCount").GetInt32() == 10_000_000 &&
+        System.Buffers.Text.Base64Url.DecodeFromChars(recoveredImage.Text("data")).Length == 2_000_000,
+        "The new master serves the committed image after a gateway handoff.");
+    Console.WriteLine("PASS: Committed image bytes survive gateway master transfer.");
     await ActivitiesScenario.RunAsync(first, second, gatewayOrigin);
 }
 catch
@@ -1170,6 +1194,38 @@ internal sealed class Peer : IAsyncDisposable
             """);
         if (!OperatingSystem.IsWindows())
             File.SetUnixFileMode(gh, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+
+        var claude = Path.Combine(TestProviderPath, "claude-chat");
+        await File.WriteAllTextAsync(claude, """
+            #!/bin/sh
+            cat >/dev/null
+            case "$*" in *'--output-format stream-json --verbose --include-partial-messages'*) ;; *) exit 1 ;; esac
+            printf '%s\n' '{"type":"stream_event","event":{"type":"message_start"}}'
+            printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"private reasoning"}}}'
+            printf '%s\n' '{"type":"stream_event","parent_tool_use_id":"nested","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"subagent text"}}}'
+            printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"raw tool input"}}}'
+            printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Public answer"}}}'
+            sleep 1
+            printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":" in progress"}}}'
+            sleep 1
+            printf '%s\n' '{"type":"result","is_error":false,"result":"Public answer complete."}'
+            """);
+        if (!OperatingSystem.IsWindows())
+            File.SetUnixFileMode(claude, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        await File.WriteAllTextAsync(Path.Combine(_fixtures, "relay.json"), JsonSerializer.Serialize(new
+        {
+            enableDemoProfile = true,
+            profiles = new[]
+            {
+                new { id = "demo", harness = "demo", account = "Demo", command = (string?)null },
+                new { id = "claude-chat", harness = "claude", account = "Claude fixture", command = (string?)claude }
+            },
+            routingProfiles = new[]
+            {
+                new { id = "fixture-claude-routing", name = "Claude routing fixture", security = "restricted",
+                    entries = new[] { new { accountId = "claude-chat", model = "fixture-claude", reservePercent = 0 } } }
+            }
+        }));
     }
 
     public async Task CheckPullRequestWatchNowAsync(Guid id)
@@ -1362,6 +1418,16 @@ internal sealed class Peer : IAsyncDisposable
             throw Failure($"{path} expected {(int)expected} but was {(int)response.StatusCode}. {content}");
         using var data = JsonDocument.Parse(content);
         return data.RootElement.Clone();
+    }
+
+    public async Task ExpireConversationLeaseAsync(Guid turn)
+    {
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand(
+            "UPDATE conversation_turns SET lease_until=now()-interval '1 second' WHERE id=$1", connection);
+        command.Parameters.Add(new NpgsqlParameter<Guid> { TypedValue = turn });
+        await command.ExecuteNonQueryAsync();
     }
 
     public async Task<Guid> SeedLegacyContextAsync(Guid company, string kind, string title, string body, Guid? agent = null, Guid? team = null)

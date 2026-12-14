@@ -1,3 +1,4 @@
+using System.Buffers.Text;
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
@@ -6,7 +7,8 @@ namespace AiStudio.Relay;
 
 internal sealed record RelayConversation(Guid Id, Guid LeaseToken, string ProfileId, RelayAgent Agent,
     RelayConversationMessage[]? Messages, string? Context, string? Instructions = null, string? ThreadTitle = null, bool ReplyRequested = false,
-    JsonElement? ToolResult = null, string? OriginalRequest = null, Guid? RunnerId = null);
+    JsonElement? ToolResult = null, string? OriginalRequest = null, bool StreamReply = false, RelayConversationImage[]? Images = null, Guid? RunnerId = null);
+internal sealed record RelayConversationImage(Guid Id, string FileName, string ContentType, int ByteCount);
 internal sealed record RelayConversationMessage(string FromType, string Body, string? FromName = null, bool IsPrompt = false);
 
 internal static class ConversationHarness
@@ -47,9 +49,12 @@ internal static class ConversationHarness
     internal static bool Supports(string? harness) => harness is "codex" or "claude" or "demo";
 
     public static async Task<HarnessOutcome> ExecuteAsync(ProviderProfile profile, RelayConversation conversation,
-        RunToolsConnection tools, CancellationToken cancellationToken, Action<string>? observe = null)
+        RunToolsConnection tools, Func<Guid, int, CancellationToken, Task<JsonElement>> downloadImage,
+        Action<string>? answer, CancellationToken cancellationToken, Action<string>? observe = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        if (conversation.Images is { Length: > 0 } && !profile.NativeChatImages)
+            return new HarnessOutcome("failed", Error: "The selected profile can no longer receive chat images.");
         if (profile.Harness == "demo")
         {
             await Task.Delay(200, cancellationToken);
@@ -63,6 +68,11 @@ internal static class ConversationHarness
             var subject = string.IsNullOrWhiteSpace(lastQuestion)
                 ? ""
                 : $" I received: {Excerpt(lastQuestion, 240)}";
+            if (answer is not null)
+            {
+                answer("Demo parent response.");
+                await Task.Delay(800, cancellationToken);
+            }
             return new HarnessOutcome("succeeded", "Demo parent response." + subject +
                 " I can discuss the request and suggest a task for an execution agent.");
         }
@@ -74,19 +84,72 @@ internal static class ConversationHarness
         {
             var codex = profile.Harness == "codex";
             var provider = codex ? "Codex" : "Claude Code";
+            var systemPrompt = SystemPrompt(conversation.Instructions, conversation.ThreadTitle is not null);
+            var prompt = MakePrompt(conversation);
+            var paths = new List<string>();
+            if (conversation.Images is { Length: > 0 } images)
+            {
+                foreach (var image in images)
+                {
+                    var extension = image.ContentType switch
+                    {
+                        "image/png" => "png",
+                        "image/jpeg" => "jpg",
+                        "image/webp" => "webp",
+                        _ => throw new InvalidOperationException("Unrecognized conversation image format.")
+                    };
+                    var fileName = $"image-{paths.Count + 1}.{extension}";
+                    await using var file = File.Create(Path.Combine(workspace.FullName, fileName));
+                    for (var offset = 0; offset < image.ByteCount;)
+                    {
+                        var payload = await downloadImage(image.Id, offset, cancellationToken);
+                        var bytes = Base64Url.DecodeFromChars(payload.GetProperty("data").GetString()!);
+                        if (bytes.Length == 0 || bytes.Length > image.ByteCount - offset)
+                            throw new InvalidOperationException("The runner received an incomplete conversation image.");
+                        await file.WriteAsync(bytes, cancellationToken);
+                        offset += bytes.Length;
+                    }
+                    paths.Add(Path.Combine(workspace.FullName, fileName));
+                }
+            }
+            if (codex && answer is not null && CodexConversation.AuthFile(profile) is { } authFile)
+            {
+                var server = CreateStartInfo(profile, workspace.FullName, "codex", tools);
+                AddArguments(server, ["app-server", "--listen", "stdio://", "--strict-config",
+                    "-c", "cli_auth_credentials_store=\"file\"", .. CodexRestrictions, .. Harness.McpOptions("codex"),
+                    .. CodexQueueToolApprovals,
+                    .. (profile.Model is { } model ? new[] { "-c", $"model={Harness.TomlString(model)}" } : []),
+                    .. (profile.ReasoningEffort is { } effort ? new[] { "-c", $"model_reasoning_effort={Harness.TomlString(effort)}" } : [])]);
+                var result = await CodexConversation.ExecuteAsync(server, authFile, systemPrompt, prompt, paths, answer, cancellationToken);
+                return result.Status == "succeeded" ? Reply(result.Result, provider) : result;
+            }
             var replyPath = codex ? Path.Combine(workspace.FullName, "reply.txt") : null;
-            var info = CreateStartInfo(profile, workspace.FullName, conversation.Instructions, conversation.ThreadTitle is not null, replyPath, tools, observe is not null);
+            var info = CreateStartInfo(profile, workspace.FullName, codex ? "codex" : "claude", tools);
+            AddArguments(info, ConversationArguments(systemPrompt, replyPath, profile, answer is not null, observe is not null));
+            if (paths.Count > 0)
+            {
+                info.ArgumentList.Insert(info.ArgumentList.Count - 1, "--image");
+                info.ArgumentList.Insert(info.ArgumentList.Count - 1, string.Join(',', paths));
+            }
             var stdout = new StringBuilder();
             var exceeded = false;
-            var outcome = await Harness.ExecuteProcessAsync(info, MakePrompt(conversation), (text, fromStdout) =>
+            var stream = answer is null ? null : new ConversationOutput(codex, answer);
+            var outcome = await Harness.ExecuteProcessAsync(info, prompt, (text, fromStdout) =>
             {
-                if (fromStdout) observe?.Invoke(text);
-                if (codex || !fromStdout || exceeded) return;
+                if (!fromStdout) return;
+                observe?.Invoke(text);
+                if (stream is not null)
+                {
+                    stream.Add(text);
+                    return;
+                }
+                if (codex || exceeded) return;
                 if (stdout.Length + text.Length > MaxOutput) exceeded = true;
                 else stdout.Append(text);
             }, cancellationToken);
             if (outcome.Status == "canceled") return outcome;
             if (outcome.Status != "succeeded") return outcome with { Error = $"{provider} could not complete the conversation turn. Check the configured profile and its login." };
+            stream?.Complete();
             if (replyPath is not null)
             {
                 var replyFile = new FileInfo(replyPath);
@@ -94,6 +157,7 @@ internal static class ConversationHarness
                 exceeded = replyFile.Length > MaxOutput;
                 if (!exceeded) return Reply(await File.ReadAllTextAsync(replyPath, cancellationToken), provider);
             }
+            if (stream is not null && !codex) return ReadClaudeResponse(stream.Result);
             return exceeded
                 ? new HarnessOutcome("failed", Error: $"{provider}'s conversation response exceeded the output limit.")
                 : ReadClaudeResponse(observe is null ? stdout.ToString() :
@@ -107,9 +171,9 @@ internal static class ConversationHarness
         }
     }
 
-    private static ProcessStartInfo CreateStartInfo(ProviderProfile profile, string directory, string? instructions, bool group, string? replyPath, RunToolsConnection tools, bool observeUsage)
+    private static ProcessStartInfo CreateStartInfo(ProviderProfile profile, string directory, string command, RunToolsConnection tools)
     {
-        var info = new ProcessStartInfo(profile.Command ?? (replyPath is null ? "claude" : "codex"))
+        var info = new ProcessStartInfo(profile.Command ?? command)
         {
             WorkingDirectory = directory, UseShellExecute = false, CreateNoWindow = true,
             RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
@@ -120,38 +184,55 @@ internal static class ConversationHarness
         foreach (var (key, value) in profile.Environment) info.Environment[key] = value;
         info.Environment[Harness.ToolsUrlVariable] = tools.Url;
         info.Environment[Harness.ToolsTokenVariable] = tools.Token;
+        return info;
+    }
+
+    private static void AddArguments(ProcessStartInfo info, string[] arguments)
+    {
+        foreach (var argument in arguments) info.ArgumentList.Add(argument);
+    }
+
+    private static string SystemPrompt(string? instructions, bool group)
+    {
         var systemPrompt = group
             ? Instruction.Replace("Reply directly to the operator.",
                 $"Read the marked chat message and decide whether to reply. A greeting or a direct question from a person usually calls for a response. If you can add something useful, reply in the thread as yourself. Avoid repeated acknowledgments or restating what another participant has already said. If you choose to pass, return exactly {NoReply}. Only share information appropriate for everyone in the thread.",
                 StringComparison.Ordinal)
             : Instruction;
         if (instructions is not null) systemPrompt += "\n\nCompany instructions\n" + instructions;
-        string[] arguments = replyPath is not null
-        ?
+        return systemPrompt;
+    }
+
+    private static readonly string[] CodexRestrictions =
+    [
+        "-c", "approval_policy=\"never\"",
+        "--disable", "shell_tool", "--disable", "shell_snapshot", "--disable", "view_image",
+        "--disable", "plugins", "--disable", "apps", "--disable", "hooks",
+        "--disable", "image_generation", "--disable", "multi_agent", "--disable", "multi_agent_v2", "--disable", "goals",
+        "-c", "web_search=\"disabled\"", "-c", "mcp_servers={}"
+    ];
+
+    private static string[] ConversationArguments(string systemPrompt, string? replyPath, ProviderProfile profile, bool stream, bool observeUsage)
+        => replyPath is not null ?
         [
-            "exec", .. (profile.Model is null ? [] : new[] { "--json" }), .. ModelRouting.Arguments(profile), "-c", "approval_policy=\"never\"", "--sandbox", "read-only",
-            "--skip-git-repo-check", "--ephemeral", "--ignore-user-config", "--ignore-rules",
-            "--disable", "shell_tool", "--disable", "shell_snapshot", "--disable", "view_image",
-            "--disable", "plugins", "--disable", "apps", "--disable", "hooks",
-            "--disable", "image_generation", "--disable", "multi_agent", "--disable", "multi_agent_v2", "--disable", "goals",
-            "-c", "web_search=\"disabled\"", "-c", "mcp_servers={}",
+            "exec", .. ModelRouting.Arguments(profile), "--sandbox", "read-only",
+            "--skip-git-repo-check", "--ephemeral", "--ignore-user-config", "--ignore-rules", .. CodexRestrictions,
             "-c", $"developer_instructions={Harness.TomlString(systemPrompt)}",
+            .. stream ? new[] { "--json" } : [],
             "--output-last-message", replyPath,
             .. Harness.McpOptions(profile.Harness), .. CodexQueueToolApprovals, "-"
         ]
         :
         [
-            "--print", "--output-format", observeUsage ? "stream-json" : "json",
-            .. (observeUsage ? new[] { "--verbose" } : []), .. ModelRouting.Arguments(profile),
+            "--print", "--output-format", stream || observeUsage ? "stream-json" : "json",
+            .. stream ? new[] { "--verbose", "--include-partial-messages" } : observeUsage ? new[] { "--verbose" } : [],
+            .. ModelRouting.Arguments(profile),
             "--restricted", "--permission-mode", "dontAsk", "--tools", "",
             .. Harness.McpOptions(profile.Harness),
             "--disable-slash-commands", "--no-session-persistence",
             "--settings", """{"disableAllHooks":true,"disableClaudeAiConnectors":true}""",
             "--system-prompt", systemPrompt
         ];
-        foreach (var argument in arguments) info.ArgumentList.Add(argument);
-        return info;
-    }
 
     private static string MakePrompt(RelayConversation conversation)
     {
@@ -177,6 +258,7 @@ internal static class ConversationHarness
             originalRequest = conversation.ToolResult is null ? null : Excerpt(conversation.OriginalRequest, 3000),
             backgroundResult = conversation.ToolResult,
             recentMessages = recent,
+            attachedImages = conversation.Images?.Select(image => image.FileName),
             request = conversation.ToolResult?.Property("action").Optional() == "pr_changed"
                 ? "Review these new pull request updates and continue the relevant work. Decide whether a reply would help the thread."
                 : conversation.ToolResult is not null

@@ -1,9 +1,14 @@
+import { chatImages, clearChatImages, showChatImages } from './chat-images.js';
+import { chatDraftScope, readChatDraft, saveChatDraft, chatDraftStorageFailed, clearChatDraftScope, applyChatHideCursor } from './chat-drafts.js';
+import { FirstMessage, isChatView } from './chat-first-message.js';
+
 const $ = (selector) => document.querySelector(selector);
 const content = $('#content');
 const issueResetStatus = $('#issue-reset-status');
 const dialog = $('#dialog');
 const dialogBody = $('#dialog-body');
-const views = { work: 'Work', activity: 'Activity', approvals: 'Approvals', organization: 'Organization', agents: 'Agents', inbox: 'Chats', chat: 'Chats', runners: 'Runners', usage: 'Usage' };
+const chatHideDialog = $('#chat-hide-dialog');
+const views = { work: 'Work', activity: 'Activity', approvals: 'Approvals', organization: 'Organization', agents: 'Agents', inbox: 'Chats', chat: 'Chats', runners: 'Runners' };
 const contextScopes = ['scopeAgentId', 'scopeDepartmentId', 'scopeTeamId', 'scopeRoleId'];
 const contextKinds = { memory: 'Memory', wiki: 'Wiki', policy: 'Policy', reference: 'Reference', prompt: 'Prompt' };
 const defaultIssueFilters = { repository: '', status: 'open', labels: [] };
@@ -26,10 +31,13 @@ const state = {
   chats: chatState(), chatGuest: { token: sessionStorage.getItem('ai-studio-chat-token') || '', company: null },
 };
 const dateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+const chatTimeFormat = new Intl.DateTimeFormat(undefined, { timeStyle: 'short' });
+const chatDateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' });
 let refreshing = false;
 let refreshAgain = false;
 let selectionRevision = 0;
 let lastPage = '';
+const chatSends = new Map();
 
 function escape(value) {
   return String(value ?? '').replace(/[&<>"']/g, (character) => ({
@@ -125,6 +133,7 @@ function viewForHash() {
 
 function saveCompany(id) {
   if (id !== state.companyId) {
+    saveChatReadingPosition($('.chat-timeline'));
     selectionRevision += 1;
     state.context = contextState();
     state.organization = null;
@@ -132,6 +141,7 @@ function saveCompany(id) {
     state.activity = activityState();
     state.trackerIssues = null;
     state.chats = chatState();
+    if (chatHideDialog.open) chatHideDialog.close();
   }
   state.companyId = id;
   if (id) localStorage.setItem('ai-studio-company', id);
@@ -244,29 +254,64 @@ function render() {
     const issueFilter = state.view === 'work' && focused?.matches('#issue-filters select') ? focused.name : null;
     if (state.authRequired && content.contains(focused) && focused?.matches('input')) return;
     const search = content.querySelector('#context-search [name=q]');
-    const chatSearchFocused = focused?.id === 'chat-search';
     const searchValue = search?.value;
     const searchFocused = search && focused === search;
     const chatFocused = focused?.id === 'chat-draft';
+    const firstMessageFocused = focused?.closest('.chat-first-message');
+    const chatSearchFocused = focused?.id === 'chat-search';
+    const chatMoreFocused = focused?.id === 'chat-more-summary';
+    const previousMore = content.querySelector('.chat-more');
     const timeline = content.querySelector('.chat-timeline');
-    const distanceFromBottom = timeline?.dataset.thread === state.chats.selected
-      ? timeline.scrollHeight - timeline.scrollTop - timeline.clientHeight
-      : state.chats.history.get(state.chats.selected)?.distance ?? 0;
+    const readingPosition = chatReadingPosition(timeline);
+    const openMembers = content.querySelector('.chat-members')?.open;
+    const openRevisions = $('#chat-saved-revisions')?.open;
+    const chatFocusId = focused?.closest('.chat-layout') ? focused.id : '';
     content.innerHTML = markup;
+    const firstMessageRoot = $('#chat-first-message');
+    if (firstMessageRoot) {
+      state.chats.firstMessage.mount(firstMessageRoot, state.chats.list);
+      if (firstMessageFocused && focused.isConnected) focused.focus({ preventScroll: true });
+    }
+    const composer = $('#chat-composer');
+    const images = composer && existingChatImages();
+    if (images) {
+      images.mount($('#chat-image-composer'), composer, syncExistingImageDraft, Boolean(getChatDraft(activeChatDraftKey()).operation));
+      syncExistingImageDraft();
+    }
+    sizeChatLayout();
     if (issueResetStatus.textContent && !content.querySelector('#issue-filters')) issueResetStatus.textContent = '';
     if (chatFocused) {
       const draft = $('#chat-draft');
       draft?.focus({ preventScroll: true });
-      draft?.setSelectionRange(focused.selectionStart, focused.selectionEnd);
+      draft?.setSelectionRange(focused.selectionStart, focused.selectionEnd, focused.selectionDirection);
+      if (draft) draft.scrollTop = focused.scrollTop;
     }
     if (chatSearchFocused) {
-      const replacement = $('#chat-search');
-      replacement?.focus({ preventScroll: true });
-      replacement?.setSelectionRange(focused.selectionStart, focused.selectionEnd);
+      const search = $('#chat-search');
+      search?.focus({ preventScroll: true });
+      search?.setSelectionRange(focused.selectionStart, focused.selectionEnd, focused.selectionDirection);
     }
-    sizeChatDraft();
+    const history = content.querySelector('.chat-history-scroll');
+    if (history) history.scrollTop = state.chats.historyScroll;
+    const more = content.querySelector('.chat-more');
+    if (more && more.dataset.thread === previousMore?.dataset.thread) {
+      more.open = previousMore.open;
+      if (chatMoreFocused) more.querySelector('summary').focus({ preventScroll: true });
+    }
     const updatedTimeline = content.querySelector('.chat-timeline');
-    if (updatedTimeline) updatedTimeline.scrollTop = Math.max(0, updatedTimeline.scrollHeight - updatedTimeline.clientHeight - distanceFromBottom);
+    if (updatedTimeline) {
+      const sameThread = updatedTimeline.dataset.thread === timeline?.dataset.thread;
+      if (sameThread && openMembers && $('.chat-members')) $('.chat-members').open = true;
+      if (sameThread && openRevisions && $('#chat-saved-revisions')) $('#chat-saved-revisions').open = true;
+      const restore = state.chats.historyRestore;
+      const position = restore?.thread === updatedTimeline.dataset.thread && !restore.pending
+        ? restore.position : sameThread ? readingPosition : null;
+      applyChatReadingPosition(updatedTimeline, position);
+      if (restore?.thread === updatedTimeline.dataset.thread && !restore.pending && updatedTimeline.clientHeight) {
+        state.chats.historyRestore = null;
+      }
+      if (sameThread && chatFocusId && !chatFocused) document.getElementById(chatFocusId)?.focus({ preventScroll: true });
+    }
     if (searchValue !== undefined && state.view === 'organization' && search.dataset.company === state.companyId &&
         search.dataset.query === state.context.query) {
       const replacement = content.querySelector('#context-search [name=q]');
@@ -287,6 +332,22 @@ function render() {
     if (issueFilter) content.querySelector(`#issue-filters select[name="${issueFilter}"]`)?.focus({ preventScroll: true });
   }
   if (state.view === 'organization') renderOrganizationTree();
+  if (state.chats.focusHeading) {
+    const heading = content.querySelector('#chat-detail-heading');
+    if (heading) {
+      heading.focus({ preventScroll: true });
+      state.chats.focusHeading = false;
+    }
+  }
+  if (isChatView(state.view)) {
+    if ($('#chat-first-message')) state.chats.firstMessage.mount($('#chat-first-message'), state.chats.list);
+    syncExistingImageDraft();
+    showChatImages(content, currentChatDraftScope(), chatRequester());
+  } else showChatImages(document.createDocumentFragment(), null, null);
+  const discoveryStatus = $('#chat-discovery-status');
+  const chatStatuses = [...content.querySelectorAll('.chat-layout [data-chat-status]')]
+    .filter(status => status.getClientRects().length).map(status => status.textContent).join('. ');
+  if (discoveryStatus.textContent !== chatStatuses) discoveryStatus.textContent = chatStatuses;
 }
 
 function renderAuth() {
@@ -701,57 +762,222 @@ function messageRows(messages) {
 }
 
 function chatState() {
-  return { list: null, selected: '', thread: null, draft: '', mention: null, asked: new Set(), older: [], cursor: null,
-    query: '', error: '', pending: false, sending: null, retry: null, mobileHistory: false, sendError: '', history: new Map() };
+  return { list: null, selected: '', thread: null, pane: 'history', historyScroll: 0, focusHeading: false,
+    query: '', listUpdated: null, listFailed: false, listPending: false,
+    mention: null, older: [], cursor: null, error: '', detailRequest: null, historyRestore: null,
+    earlierRequest: null, earlierFailed: false, newPosts: 0, hideEpoch: 0, olderReplies: new Map(), reconnecting: false };
 }
 
-function chatDraftKey(chat, id) {
-  return chat.draftScope ? `ai-studio:draft:${chat.draftScope}:${id}` : null;
+function chatDraftKey(scope, thread) {
+  return scope && thread ? `${scope}${thread}:draft` : '';
 }
 
-function readChatDraft(chat, id) {
+function currentChatDraftScope() {
+  if (state.view === 'chat') return chatDraftScope(state.chatGuest.company, state.chatGuest.actor ?? state.chats.list?.id);
+  return chatDraftScope(state.companyId, state.chats.list?.id);
+}
+
+function activeChatDraftKey() {
+  return chatDraftKey(currentChatDraftScope(), state.chats.selected);
+}
+
+function existingChatImages() {
+  const scope = currentChatDraftScope();
+  return scope && state.chats.selected ? chatImages(scope, state.chats.selected, 'thread', chatRequester()) : null;
+}
+
+function directImageRecipients(draft) {
+  const members = state.chats.thread?.members ?? [];
+  const agents = members.filter(member => member.kind === 'agent');
+  if (members.length === 2 && agents.length === 1) return agents;
+  return agents.filter(member => {
+    if (draft.asks.includes(member.id)) return true;
+    const name = member.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const selected = draft.mentions?.[member.name];
+    return (!selected || selected === member.id) &&
+      new RegExp(`(?<!\\S)@${name}(?=$|[\\s.,!?:;)])`, 'iu').test(draft.body);
+  });
+}
+
+function syncExistingImageDraft() {
+  const images = existingChatImages();
+  const form = $('#chat-composer');
+  if (!form || !images) return;
+  const draft = getChatDraft(activeChatDraftKey());
+  if (!images.loading && Boolean(draft.hasImages) !== Boolean(images.ids.length)) {
+    draft.hasImages = Boolean(images.ids.length);
+    storeChatDraft(activeChatDraftKey(), draft);
+    const badge = content.querySelector(`[data-draft-thread="${CSS.escape(state.chats.selected)}"]`);
+    if (badge) badge.hidden = !hasChatDraft(draft);
+  }
+  const requested = directImageRecipients(draft);
+  const unsupported = draft.attachmentReview?.unsupported ?? requested.filter(agent => !agent.canReceiveImages).map(agent => agent.id);
+  const capable = draft.attachmentReview?.capable ?? requested.filter(agent => agent.canReceiveImages).map(agent => agent.id);
+  const review = $('#chat-image-review');
+  const agents = state.chats.thread?.members ?? [];
+  const statuses = agents.filter(agent => unsupported.includes(agent.id) || capable.includes(agent.id)).map(agent =>
+    `<p>${escape(agent.name)} ${unsupported.includes(agent.id) ? 'can receive text only.' : 'can receive images.'}</p>`).join('');
+  const textOnly = unsupported.length > 0 && draft.body.trim() && !draft.operation;
+  const notice = images.ids.length && !draft.editingImages ? statuses +
+    (textOnly ? `<div class="actions">${button('Keep editing', 'chat-edit-images')}${button('Send text only', 'chat-send-text')}</div>` : '') : '';
+  if (review.dataset.markup !== notice) {
+    review.dataset.markup = notice;
+    review.innerHTML = notice;
+  }
+  $('#chat-send').disabled = chatSends.has(activeChatDraftKey()) || (!draft.operation &&
+    (!images.ready || (!draft.body.trim() && !images.ids.length) || (images.ids.length > 0 && unsupported.length > 0)));
+  const discard = $('#chat-discard-draft');
+  if (discard) discard.disabled = Boolean(draft.operation) || !(hasChatDraft(draft) || images.ids.length);
+}
+
+function getChatDraft(key) {
+  return readChatDraft(key) ?? { body: '', asks: [], revision: null, operation: null, rejected: false, saved: [] };
+}
+
+function hasChatDraft(draft) {
+  return Boolean(draft.body || draft.asks.length || draft.operation || draft.saved.length || draft.attachmentReview || draft.hasImages);
+}
+
+function storeChatDraft(key, draft) {
+  saveChatDraft(key, hasChatDraft(draft) ? draft : null);
+}
+
+function editChatDraft(changes) {
+  const { selected } = state.chats;
+  const key = chatDraftKey(currentChatDraftScope(), selected);
+  const draft = { ...getChatDraft(key), ...changes, attachmentReview: null, editingImages: false, revision: crypto.randomUUID() };
+  storeChatDraft(key, draft);
+  const row = content.querySelector(`[data-draft-thread="${CSS.escape(selected)}"]`);
+  if (row) row.hidden = !hasChatDraft(draft);
+  const discard = $('#chat-discard-draft');
+  if (discard) discard.disabled = !hasChatDraft(draft) || Boolean(draft.operation);
+  const send = $('#chat-send');
+  if (send) syncExistingImageDraft();
+  const storage = $('#chat-draft-storage');
+  if (storage) storage.hidden = !chatDraftStorageFailed(key);
+}
+
+function completeChatSend(key, operation, accepted) {
+  const draft = getChatDraft(key);
+  if (draft.operation?.operationId !== operation.operationId) return;
+  draft.operation = null;
+  if (draft.revision === operation.revision) {
+    draft.rejected = !accepted;
+    if (accepted) {
+      draft.body = '';
+      draft.asks = [];
+      draft.mentions = {};
+      if (key === chatDraftKey(currentChatDraftScope(), state.chats.selected)) state.chats.mention = null;
+    }
+  } else if (!accepted) {
+    draft.saved = [...draft.saved, { body: operation.originalBody, asks: operation.askAgents, rejected: true }];
+  }
+  storeChatDraft(key, draft);
+}
+
+function changeSavedChatRevision(index, edit) {
+  const key = chatDraftKey(currentChatDraftScope(), state.chats.selected);
+  const draft = getChatDraft(key);
+  const revision = draft.saved[index];
+  if (!revision) return;
+  draft.saved = draft.saved.filter((_, position) => position !== index);
+  if (edit) {
+    if (draft.body || draft.asks.length)
+      draft.saved.push({ body: draft.body, asks: draft.asks, rejected: draft.rejected });
+    Object.assign(draft, revision, { revision: crypto.randomUUID() });
+    state.chats.mention = null;
+  }
+  storeChatDraft(key, draft);
+  render();
+  if (edit) $('#chat-draft')?.focus();
+}
+
+function announceChatSend(message) {
+  $('#chat-announcement').textContent = message;
+}
+
+async function sendChatDraft(textOnly = false) {
+  const chat = state.chats;
+  const thread = chat.selected;
+  const key = chatDraftKey(currentChatDraftScope(), thread);
+  const request = chatRequester();
+  const draft = getChatDraft(key);
+  const retry = Boolean(draft.operation);
+  const images = existingChatImages();
+  const attachmentIds = images?.ids ?? [];
+  if (!key || chatSends.has(key) || (!retry && (textOnly ? !draft.body.trim() :
+    (!images?.ready || (!draft.body.trim() && !attachmentIds.length) || $('#chat-send')?.disabled)))) return;
+  const operation = draft.operation ?? { operationId: crypto.randomUUID(), revision: draft.revision,
+    originalBody: draft.body, body: draft.body.trim(), askAgents: draft.asks,
+    attachmentIds: textOnly ? [] : attachmentIds, submittedImages: attachmentIds, mentions: draft.mentions };
+  const path = `/${thread}`;
+  const lookup = () => request(`${path}?operationId=${operation.operationId}`);
+  const visible = () => state.chats === chat && chat.selected === thread && ['chat', 'inbox'].includes(state.view);
+  const finish = accepted => {
+    if (getChatDraft(key).operation?.operationId !== operation.operationId) return;
+    completeChatSend(key, operation, accepted);
+    if (accepted) void images?.clear(operation.submittedImages ?? []);
+    if (visible()) announceChatSend(accepted ? 'Message sent.' : 'Message wasn’t sent.');
+  };
+  storeChatDraft(key, { ...draft, operation, rejected: false });
+  chatSends.set(key, retry ? 'checking' : 'sending');
+  announceChatSend(retry ? 'Checking delivery.' : 'Sending message.');
+  render();
   try {
-    const key = chatDraftKey(chat, id);
-    return key ? JSON.parse(localStorage.getItem(key) || '{}') : {};
-  } catch { return {}; }
-}
-
-function writeChatDraft(chat, id, draft) {
-  try {
-    const key = chatDraftKey(chat, id);
-    if (!key) return;
-    if (draft) localStorage.setItem(key, JSON.stringify(draft));
-    else localStorage.removeItem(key);
-  } catch {
-    if (state.chats === chat) chat.storageError = 'Drafts are available only in this tab.';
+    const previous = retry ? await lookup() : null;
+    const payload = { operationId: operation.operationId, body: operation.body,
+      askAgents: operation.askAgents, attachmentIds: operation.attachmentIds, mentions: operation.mentions };
+    const result = previous?.postId ? { id: previous.postId } : await request(path, payload);
+    if (result.attachmentReview) {
+      const current = getChatDraft(key);
+      storeChatDraft(key, { ...current, operation: null, attachmentReview: result.attachmentReview, editingImages: false });
+      return;
+    }
+    if (!result.id) throw new Error('Missing delivery acknowledgement.');
+    finish(true);
+  } catch (error) {
+    const rejected = retry ? [400, 413, 422] : [400, 401, 403, 404, 413, 422, 429];
+    if (rejected.includes(error.status)) {
+      finish(false);
+    } else {
+      chatSends.set(key, 'checking');
+      if (visible()) {
+        announceChatSend('Checking delivery.');
+        render();
+      }
+      const receipt = await lookup().catch(() => null);
+      if (receipt?.postId) finish(true);
+      else if (visible()) announceChatSend('Delivery unconfirmed. Retry delivery to check again.');
+    }
+  } finally {
+    chatSends.delete(key);
+    if (state.chats === chat && ['chat', 'inbox'].includes(state.view)) {
+      render();
+      await refreshChats();
+    }
   }
 }
 
-function saveChatDraft(chat, id = chat.selected) {
-  if (!id) return;
-  writeChatDraft(chat, id, chat.draft || chat.asked.size || chat.retry
-    ? { text: chat.draft, asks: [...chat.asked], retry: chat.retry } : null);
-}
-
-function sizeChatDraft() {
-  const draft = $('#chat-draft');
-  if (!draft) return;
-  draft.style.height = 'auto';
-  draft.style.height = `${draft.scrollHeight + 2}px`;
-}
-
-async function chatRequest(path = '', body) {
+function chatRequester() {
   const token = state.view === 'chat' ? state.chatGuest.token : state.token;
   const company = state.view === 'chat' ? state.chatGuest.company : state.companyId;
+  return (path, body, signal) => sendChatRequest(company, token, path, body, signal);
+}
+
+function chatRequest(path, body) {
+  return chatRequester()(path, body);
+}
+
+async function sendChatRequest(company, token, path = '', body, signal) {
   const route = path === '/session' ? path : `/${encodeURIComponent(company)}${path}`;
   const response = await fetch(`/api/chats${route}`, {
     method: body ? 'POST' : 'GET',
     headers: { ...(body ? { 'Content-Type': 'application/json' } : {}), ...(token ? { Authorization: `Bearer ${token}` } : {}) },
     ...(body ? { body: JSON.stringify(body) } : {}),
-    signal: AbortSignal.timeout(10_000),
+    signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(10_000)]) : AbortSignal.timeout(10_000),
   });
   const result = await response.json();
-  if (!response.ok) throw new Error(result.error || 'Could not load chats.');
+  if (!response.ok) throw Object.assign(new Error(result.error || 'Could not load chats.'), { status: response.status });
   return result;
 }
 
@@ -764,9 +990,12 @@ async function refreshGuestChats() {
     try {
       const session = await chatRequest('/session');
       if (!session.companyId) throw new Error('Use your personal chat token.');
+      if (state.chatGuest !== guest) return;
       guest.company = session.companyId;
+      guest.actor = session.id;
       guest.error = '';
       sessionStorage.setItem('ai-studio-chat-token', guest.token);
+      render();
     } catch (error) {
       guest.error = error.message;
       guest.token = '';
@@ -779,55 +1008,349 @@ async function refreshGuestChats() {
   else render();
 }
 
-async function refreshChats() {
+function chatIsCurrent(chat) {
+  return state.chats === chat && ['inbox', 'chat'].includes(state.view);
+}
+
+async function refreshChats(detailOnly = false) {
   const chat = state.chats;
-  if (chat.pending) return;
-  chat.pending = true;
-  const selected = chat.selected;
-  const company = state.view === 'chat' ? state.chatGuest.company : state.companyId;
+  const request = chatRequester();
+  await Promise.all([detailOnly ? null : refreshChatList(chat, request), refreshChatDetail(chat, request)]);
+}
+
+async function refreshChatList(chat, request) {
+  if (chat.listPending) return;
+  chat.listPending = true;
+  const hideEpoch = chat.hideEpoch;
   try {
-    const [list, thread] = await Promise.all([chatRequest(), selected ? chatRequest(`/${selected}`) : null]);
-    if (state.chats !== chat) return;
+    const list = await request();
+    if (state.chats !== chat || chat.hideEpoch !== hideEpoch) return;
     chat.list = list;
-    chat.draftScope = `${company}:${list.id}`;
-    if (chat.selected === selected && thread) {
-      if (!chat.thread) chat.cursor = thread.older;
-      else {
-        const ids = new Set(thread.posts.map(post => post.id));
-        chat.older = [...chat.older, ...chat.thread.posts.filter(post => !ids.has(post.id))];
-      }
-      chat.thread = thread;
+    const scope = currentChatDraftScope();
+    for (const [id, cursor] of Object.entries(list.hiddenThrough ?? {})) {
+      if (scope && cursor && readChatDraft(`${scope}${id}:hidden-through`) !== cursor)
+        void chatImages(scope, id, 'thread', request).clear();
+      applyChatHideCursor(scope, id, cursor);
     }
-    chat.error = '';
-  } catch (error) {
-    if (state.chats === chat && chat.selected === selected) chat.error = error.message;
+    chat.listUpdated = new Date();
+    chat.listFailed = false;
+  } catch {
+    chat.listFailed = true;
   } finally {
-    chat.pending = false;
-    if (state.chats === chat && ['inbox', 'chat'].includes(state.view)) render();
-    if (state.chats === chat && selected !== chat.selected && ['inbox', 'chat'].includes(state.view)) refreshChats();
+    chat.listPending = false;
+    if (chatIsCurrent(chat)) render();
   }
 }
 
-async function selectChat(id) {
-  const chat = state.chats;
-  if (chat.selected === id && chat.thread) {
-    chat.mobileHistory = false;
-    render();
-    $('#chat-title')?.focus({ preventScroll: true });
-    return;
+async function refreshChatDetail(chat, request) {
+  const selected = chat.selected;
+  if (!selected || !chat.list || chat.detailRequest) return;
+  const load = {};
+  chat.detailRequest = load;
+  const current = () => state.chats === chat && chat.detailRequest === load;
+  try {
+    const thread = await request(`/${selected}`);
+    if (!current()) return;
+    const opening = !chat.thread;
+    if (opening || !chat.thread.posts.length) chat.cursor = thread.older;
+    else await mergeChatUpdates(chat, thread, request, current);
+    if (!current()) return;
+    for (const reply of thread.replySnapshots ?? []) {
+      const known = chat.olderReplies.get(reply.turnId);
+      if (known && known.sequence <= reply.sequence) chat.olderReplies.set(reply.turnId, reply);
+    }
+    chat.thread = thread;
+    chat.reconnecting = false;
+    chat.error = '';
+    const scope = currentChatDraftScope();
+    const key = chatDraftKey(scope, selected);
+    const { operation } = getChatDraft(key);
+    if (operation && thread.posts.some(post => post.operationId === operation.operationId)) {
+      completeChatSend(key, operation, true);
+      void chatImages(scope, selected, 'thread', request).clear(operation.submittedImages ?? []);
+      if (chatSends.has(key)) announceChatSend('Message sent.');
+    }
+    if (opening) {
+      restoreChatReadingPosition(chat, selected, request);
+      if (operation && getChatDraft(key).operation && !chatSends.has(key)) {
+        request(`/${selected}?operationId=${operation.operationId}`).then(receipt => {
+          if (receipt.postId) {
+            completeChatSend(key, operation, true);
+            void chatImages(scope, selected, 'thread', request).clear(operation.submittedImages ?? []);
+            if (chatIsCurrent(chat)) render();
+          }
+        }).catch(() => {});
+      }
+    }
+  } catch (error) {
+    if (!current()) return;
+    if (error.status === 404) {
+      Object.assign(chat, { thread: null, older: [], cursor: null, historyRestore: null, earlierRequest: null });
+    }
+    chat.reconnecting = Boolean(chat.thread);
+    chat.error = error.status === 404 ? 'This chat is unavailable.' : 'Try again to get the latest messages.';
+  } finally {
+    if (current()) {
+      chat.detailRequest = null;
+      if (chatIsCurrent(chat)) {
+        render();
+        if (chat.focusComposer && chat.thread?.chat.id === chat.focusComposer && !chat.firstMessage?.active) {
+          $('#chat-draft')?.focus();
+          chat.focusComposer = null;
+        }
+      }
+    }
   }
-  const timeline = $('.chat-timeline');
-  if (chat.selected && timeline) chat.history.set(chat.selected, { older: chat.older, cursor: chat.cursor, thread: chat.thread,
-    distance: timeline.scrollHeight - timeline.scrollTop - timeline.clientHeight });
-  saveChatDraft(chat);
-  const saved = readChatDraft(chat, id);
-  const history = chat.history.get(id);
-  Object.assign(chat, { selected: id, thread: history?.thread ?? null, older: history?.older ?? [], cursor: history?.cursor ?? null,
-    draft: saved.text ?? '', mention: null,
-    asked: new Set(saved.asks ?? []), retry: saved.retry ?? null, error: '', sendError: '', mobileHistory: !id });
+}
+
+async function mergeChatUpdates(chat, thread, request, current) {
+  const last = chat.thread.posts.at(-1)?.id;
+  if (!last || last === thread.posts.at(-1)?.id) return;
+  // Bridge the gap if more than one page arrived while this tab was away.
+  let page = thread;
+  const bridge = [];
+  while (current() && last && !page.posts.some(post => post.id === last) && page.older) {
+    page = await request(`/${chat.selected}?before=${encodeURIComponent(page.older)}`);
+    bridge.unshift(...page.posts);
+  }
+  if (!current()) return;
+  const arriving = [...bridge, ...thread.posts];
+  const index = arriving.findIndex(post => post.id === last);
+  const timeline = $('#chat-timeline');
+  if (index >= 0 && (timeline?.clientHeight ? !chatReadingPosition(timeline)?.follow
+    : readChatDraft(chatPositionKey(chat.selected))?.postId)) {
+    chat.newPosts += arriving.length - index - 1;
+  }
+  const latestIds = new Set(thread.posts.map(post => post.id));
+  chat.older = [...new Map([...chat.older, ...chat.thread.posts, ...bridge]
+    .filter(post => !latestIds.has(post.id)).map(post => [post.id, post])).values()];
+}
+
+function selectChat(id, focusComposer = false) {
+  const chat = state.chats;
+  chat.firstMessage?.close();
+  chat.focusComposer = focusComposer ? id : null;
+  if (chat.selected !== id) {
+    saveChatReadingPosition($('.chat-timeline'));
+    Object.assign(chat, { selected: id, thread: null, older: [], cursor: null, mention: null, error: '',
+      detailRequest: null, earlierRequest: null, earlierFailed: false, historyRestore: null, positionNotice: '', newPosts: 0, olderReplies: new Map(), reconnecting: false });
+    announceChatSend('');
+  } else if (chat.pane === 'history' && chat.thread && !chat.historyRestore?.pending) {
+    restoreChatReadingPosition(chat, id, chatRequester());
+  }
+  const history = content.querySelector('.chat-history-scroll');
+  if (history?.clientHeight) chat.historyScroll = history.scrollTop;
+  chat.pane = 'detail';
+  chat.focusHeading = !focusComposer;
   render();
-  await refreshChats();
-  if (id && state.chats === chat && chat.selected === id) $('#chat-title')?.focus({ preventScroll: true });
+  if (chat.thread) return;
+  return refreshChats();
+}
+
+function moveAfterHide(chat, id, previous) {
+  const visible = new Set(chat.list.threads.map(item => item.id));
+  const index = previous.findIndex(item => item.id === id);
+  const next = previous.slice(index + 1).find(item => visible.has(item.id));
+  const prior = index >= 0 && previous.slice(0, index).reverse().find(item => visible.has(item.id));
+  const successor = (next || prior || chat.list.threads[0])?.id ?? '';
+  if (successor) selectChat(successor);
+  else Object.assign(chat, { selected: '', thread: null, older: [], cursor: null, pane: 'history', detailRequest: null });
+}
+
+function focusChatAfterHide(chat) {
+  const row = [...content.querySelectorAll('.chat-list-item')].find(item => item.dataset.value === chat.selected);
+  (row ?? content.querySelector('[data-action="chat-new"]'))?.focus();
+}
+
+function hideChat(id) {
+  const chat = state.chats;
+  const thread = chat.thread;
+  if (id !== chat.selected || thread?.chat.id !== id || chatSends.has(activeChatDraftKey())) return;
+
+  const form = $('#chat-hide-form');
+  const cancel = $('#chat-hide-cancel');
+  const submit = $('#chat-hide-submit');
+  const title = $('#chat-hide-title');
+  const error = $('#chat-hide-error');
+  const lastSeen = thread.posts.at(-1)?.id ?? null;
+  let pending = false;
+  title.textContent = `Hide “${thread.chat.title}” for me?`;
+  $('#chat-hide-members').textContent = thread.members.map(member => member.name).join(', ');
+  $('#chat-hide-activity').textContent = `Latest activity · ${time(thread.chat.updatedAt)}`;
+  error.textContent = '';
+  submit.textContent = 'Hide for me';
+  const restoreFocus = () => {
+    if (state.chats !== chat || !['inbox', 'chat'].includes(state.view)) return;
+    if (chat.selected === id) $('#chat-more-summary')?.focus();
+    else focusChatAfterHide(chat);
+  };
+  cancel.onclick = () => {
+    chatHideDialog.close();
+    restoreFocus();
+  };
+  chatHideDialog.oncancel = event => {
+    event.preventDefault();
+    if (!pending) cancel.click();
+  };
+  chatHideDialog.onkeydown = event => {
+    if (event.key !== 'Tab') return;
+    const from = event.shiftKey ? cancel : submit;
+    if (pending || document.activeElement === from) {
+      event.preventDefault();
+      if (!pending) (event.shiftKey ? submit : cancel).focus();
+    }
+  };
+  form.onsubmit = async event => {
+    event.preventDefault();
+    if (pending || state.chats !== chat) return;
+    pending = true;
+    cancel.disabled = submit.disabled = true;
+    error.textContent = '';
+    submit.textContent = 'Hiding…';
+    title.focus();
+    try {
+      const result = await chatRequest(`/${id}/hide`, { lastSeen });
+      if (state.chats !== chat || !chatHideDialog.open) return;
+      chat.hideEpoch++;
+      chat.detailRequest = null;
+      if (!result.visible) {
+        chat.list.hiddenThrough = { ...chat.list.hiddenThrough, [id]: result.hiddenThrough };
+        const scope = currentChatDraftScope();
+        applyChatHideCursor(scope, id, result.hiddenThrough);
+        if (scope) void chatImages(scope, id, 'thread', chatRequester()).clear();
+        const previous = chat.list.threads;
+        chat.list.threads = previous.filter(item => item.id !== id);
+        if (chat.selected === id) moveAfterHide(chat, id, previous);
+      }
+      chatHideDialog.close();
+      render();
+      restoreFocus();
+      toast(result.visible ? 'A new message kept this chat in your list.' : 'Chat hidden for you.');
+      await refreshChats();
+    } catch {
+      error.textContent = 'Couldn’t hide this chat';
+      submit.textContent = 'Retry';
+      submit.disabled = false;
+      submit.focus();
+    } finally {
+      pending = false;
+      cancel.disabled = submit.disabled = false;
+    }
+  };
+  chatHideDialog.showModal();
+  cancel.focus();
+}
+
+function showChatHistory(resumeId) {
+  const chat = state.chats;
+  saveChatReadingPosition($('.chat-timeline'));
+  chat.firstMessage?.close();
+  chat.pane = 'history';
+  chat.focusHeading = false;
+  chat.focusComposer = null;
+  render();
+  const row = [...content.querySelectorAll('.chat-list-item')].find(item => item.dataset.value === chat.selected);
+  const resume = [...content.querySelectorAll('[data-action="chat-resume-first"]')]
+    .find(button => button.dataset.value === resumeId);
+  const target = resume ?? (resumeId === undefined ? row : null) ?? content.querySelector('[data-action="chat-new"]');
+  target?.focus({ preventScroll: target !== resume });
+  if (target === row && row) {
+    const rail = row.closest('.chat-history-scroll');
+    const item = row.getBoundingClientRect();
+    const bounds = rail.getBoundingClientRect();
+    if (item.top < bounds.top) rail.scrollTop += item.top - bounds.top;
+    else if (item.bottom > bounds.bottom) rail.scrollTop += item.bottom - bounds.bottom;
+  }
+}
+
+function chatPositionKey(thread) {
+  const scope = currentChatDraftScope();
+  return scope && thread ? `${scope}${thread}:position` : '';
+}
+
+function chatReadingPosition(timeline, anchorOnly = false) {
+  if (!timeline?.clientHeight) return null;
+  const remaining = timeline.scrollHeight - timeline.scrollTop - timeline.clientHeight;
+  if (!anchorOnly && remaining <= 48) return { follow: true };
+  const top = timeline.getBoundingClientRect().top;
+  const post = [...timeline.querySelectorAll('[data-post-id]')].find(row => row.getBoundingClientRect().bottom > top);
+  return post ? { postId: post.dataset.postId, offset: post.getBoundingClientRect().top - top } : null;
+}
+
+function applyChatReadingPosition(timeline, position) {
+  if (!timeline.clientHeight) return;
+  const post = position?.postId && timeline.querySelector(`[data-post-id="${CSS.escape(position.postId)}"]`);
+  if (post) timeline.scrollTop += post.getBoundingClientRect().top - timeline.getBoundingClientRect().top - position.offset;
+  else timeline.scrollTop = timeline.scrollHeight;
+}
+
+function saveChatReadingPosition(timeline) {
+  if (!timeline || state.chats.historyRestore?.pending) return;
+  const position = chatReadingPosition(timeline);
+  if (!position) return;
+  const key = chatPositionKey(timeline.dataset.thread);
+  const saved = readChatDraft(key);
+  if (position.follow) {
+    if (saved) saveChatDraft(key, null);
+  } else if (position.postId !== saved?.postId || position.offset !== saved.offset) {
+    saveChatDraft(key, position);
+  }
+}
+
+async function restoreChatReadingPosition(chat, selected, request) {
+  const position = readChatDraft(chatPositionKey(selected));
+  if (!position?.postId) return;
+  const restore = { thread: selected, position, pending: true };
+  chat.historyRestore = restore;
+  const current = () => state.chats === chat && chat.historyRestore === restore && chat.selected === selected;
+  const hasPost = () => [...chat.older, ...chat.thread.posts].some(post => post.id === position.postId);
+  try {
+    while (current() && !hasPost() && chat.cursor) {
+      const page = await request(`/${selected}?before=${encodeURIComponent(chat.cursor)}`);
+      if (!current()) return;
+      chat.older = [...page.posts, ...chat.older];
+      chat.cursor = page.older;
+    }
+  } catch {
+    if (current()) chat.positionNotice = 'Saved position unavailable.';
+  } finally {
+    if (current()) {
+      if (!hasPost()) {
+        chat.positionNotice = 'Saved position unavailable.';
+        saveChatDraft(chatPositionKey(selected), null);
+      }
+      restore.pending = false;
+      if (chatIsCurrent(chat)) render();
+    }
+  }
+}
+
+function sizeChatLayout() {
+  const layout = content.querySelector('.chat-layout');
+  if (!layout) return;
+  const viewport = window.visualViewport;
+  const height = viewport?.height ?? window.innerHeight;
+  const offset = viewport?.scale === 1 && height < window.innerHeight ? -viewport.offsetTop : window.scrollY;
+  layout.style.setProperty('--chat-viewport', `${height}px`);
+  layout.style.setProperty('--chat-top', `${Math.max(0, layout.getBoundingClientRect().top + offset)}px`);
+  const draft = layout.querySelector('[data-chat-draft]');
+  if (draft) sizeChatDraft(draft);
+}
+
+function sizeChatDraft(draft) {
+  draft.style.height = 'auto';
+  draft.style.height = `${draft.scrollHeight + draft.offsetHeight - draft.clientHeight}px`;
+}
+
+function chatTime(value) {
+  const date = new Date(value ?? '');
+  if (Number.isNaN(date.valueOf())) return '';
+  const format = date.toDateString() === new Date().toDateString() ? chatTimeFormat : chatDateFormat;
+  return `<time datetime="${escape(value)}" title="${escape(time(value))}">${escape(format.format(date))}</time>`;
+}
+
+function chatStatus(title, message = '', action = '') {
+  return `<div class="chat-state"><h3 data-chat-status>${escape(title)}</h3>${message ? `<p>${escape(message)}</p>` : ''}${action}</div>`;
 }
 
 function renderGuestChats() {
@@ -839,61 +1362,163 @@ function renderGuestChats() {
   </form>`;
 }
 
+const activeChatReply = reply => ['queued', 'working', 'responding'].includes(reply.state);
+
+function visibleChatReplies(chat) {
+  return [...new Map([...chat.olderReplies.values(), ...(chat.thread?.replySnapshots ?? [])]
+    .map(reply => [reply.turnId, reply])).values()];
+}
+
+function renderChatReplies(chat) {
+  if (!chat.thread.replySnapshots) {
+    return chat.thread.replies.some(reply => reply.status !== 'succeeded')
+      ? '<p class="subtext" role="status">Waiting for updates</p>' : '';
+  }
+  const status = {
+    queued: 'Queued', working: 'Working', responding: 'Responding',
+    failed: 'Reply failed', canceled: 'Canceled', no_reply: 'No reply',
+  };
+  return visibleChatReplies(chat).filter(reply => reply.state !== 'completed').map(reply => `
+    <article class="chat-post" aria-live="off" data-chat-reply="${escape(reply.turnId)}" data-reply-attempt="${reply.attempt}">
+      <div class="chat-post-meta"><strong>${escape(reply.agentName)}</strong>
+        <span class="subtext" role="status">${chat.reconnecting && activeChatReply(reply) ? 'Interrupted · Reconnecting' : escape(status[reply.state])}</span>
+      </div>
+      ${reply.partialText && reply.state !== 'no_reply' ? `<p>${escape(reply.partialText)}</p>` : ''}
+      ${reply.canCancel && !chat.reconnecting ? button('Stop reply', 'chat-cancel-reply', reply.turnId) : ''}
+      ${reply.canRetry && !chat.reconnecting ? button('Retry reply', 'chat-retry-reply', reply.turnId) : ''}
+    </article>`).join('');
+}
+
+async function controlChatReply(turnId, action) {
+  const chat = state.chats;
+  const selected = chat.selected;
+  const reply = visibleChatReplies(chat).find(item => item.turnId === turnId);
+  if (!reply) return;
+  try {
+    await chatRequest(`/${selected}/replies/${turnId}/${action}`, { attempt: reply.attempt });
+  } finally {
+    if (state.chats === chat && chat.selected === selected) await refreshChats(true);
+  }
+}
+
 function renderInbox() {
   const chat = state.chats;
   const list = chat.list;
   const thread = chat.thread;
-  const agents = thread?.members.filter(member => member.kind === 'agent') ?? [];
-  const directAgent = thread?.members.length === 2 && agents.length === 1 ? agents[0] : null;
-  const actions = list ? `<div class="actions">${list.canAddPeople ? button('Add person', 'chat-add-person') : ''}
-    ${state.view === 'chat' ? button('Sign out', 'chat-sign-out') : ''}
-    </div>` : '';
-  const banner = chat.error ? `<div class="chat-notice" role="status">${escape(chat.error)} ${button('Retry', 'chat-refresh')}</div>` : '';
-  const filtered = (list?.threads ?? []).filter(item => [item.title, item.preview, ...(item.participants ?? [])]
-    .some(value => String(value ?? '').toLocaleLowerCase().includes(chat.query.toLocaleLowerCase().trim())));
-  const threads = filtered.length ? `<ul class="chat-list">${filtered.map(item => `<li>
-    <button class="chat-list-item" type="button" data-action="chat-select" data-value="${escape(item.id)}"${chat.selected === item.id ? ' aria-current="true"' : ''}>
-      <span class="chat-row-top"><strong>${escape(item.title)}</strong><time datetime="${escape(item.updatedAt)}">${escape(time(item.updatedAt))}</time></span>
-      <span class="chat-participants">${escape((item.participants ?? []).join(', '))}</span>
-      <span class="chat-preview">${readChatDraft(chat, item.id).text ? '<strong>Draft</strong> · ' : ''}${escape(item.preview || 'No messages yet')}</span>
-    </button></li>`).join('')}</ul>` : !list ? '<p class="loading">Loading chats…</p>'
-    : chat.query ? empty('No matching chats', '', button('Clear search', 'chat-clear-search'))
-      : empty('No chats yet', 'Start a conversation when you’re ready.');
-  const details = !thread ? empty(chat.selected ? 'Loading chat…' : 'Select a chat', '') : `
-    <div class="chat-heading"><div>${button('Chats', 'chat-history', '', 'chat-back')}<h2 id="chat-title" tabindex="-1">${escape(thread.chat.title)}</h2>
-      <p>${thread.members.map(member => escape(member.name)).join(', ')}</p></div>
-      <details class="chat-more"><summary>More</summary>${button('Hide for me', 'chat-hide', chat.selected)}</details></div>
-    <div class="chat-timeline" data-thread="${escape(chat.selected)}" role="log" aria-label="Chat messages">
-    ${chat.cursor ? button('Earlier messages', 'chat-earlier') : ''}
-    ${thread.posts.length ? '' : '<p class="chat-empty-message">No messages yet.</p>'}
-    ${[...new Map([...chat.older, ...thread.posts].map(post => [post.id, post])).values()].map(post => `
-      <article class="chat-post${post.kind === 'human' && post.author === list.id ? ' chat-post--mine' : ''}">
-        <div class="chat-post-meta"><strong>${escape(post.authorName)}</strong> ${post.kind === 'agent' ? '<span class="badge">Agent</span>' : ''}
-        <time datetime="${escape(post.createdAt)}">${escape(time(post.createdAt))}</time></div>
-        ${post.bodyHtml ? `<div class="markdown-content chat-markdown">${safeMarkdown(post.bodyHtml).innerHTML}</div>` : `<p>${escape(post.body)}</p>`}
-      </article>`).join('')}
-    ${chat.sending?.selected === chat.selected ? '<p class="chat-activity">Sending message…</p>' : ''}
+  const retry = button('Retry', 'chat-retry-list');
+  const firstMessage = list ? (chat.firstMessage ??= setupFirstMessage(chat, list)) : null;
+  if (firstMessage) firstMessage.mount(null, list);
+  const query = chat.query.trim().toLocaleLowerCase();
+  const matches = list?.threads.filter(item => !query ||
+    [item.title, ...(item.participants ?? []), item.preview].some(value => value?.toLocaleLowerCase().includes(query)));
+  const actions = `${list?.canAddPeople ? button('Add person', 'chat-add-person') : ''}
+    ${state.view === 'chat' ? button('Sign out', 'chat-sign-out') : ''}`;
+  const scope = currentChatDraftScope();
+  const threads = matches?.length ? `<ul class="chat-list">${matches.map(item => `<li>
+    <button class="chat-list-item" type="button" data-action="chat-select" data-value="${escape(item.id)}"${!firstMessage?.active && chat.selected === item.id ? ' aria-current="true"' : ''}>
+      <span class="chat-list-meta"><strong>${escape(item.title)}</strong>${chatTime(item.updatedAt)}
+        <span class="chat-draft-badge" data-draft-thread="${escape(item.id)}"${hasChatDraft(getChatDraft(chatDraftKey(scope, item.id))) ? '' : ' hidden'}>Draft</span></span>
+      ${item.participants?.length ? `<span class="chat-participants">${escape(item.participants.join(' · '))}</span>` : ''}
+      <span class="chat-preview">${escape(item.preview || 'No messages yet')}</span>
+    </button></li>`).join('')}</ul>` : list
+      ? query ? chatStatus('No results', '', button('Clear search', 'chat-clear-search'))
+        : chatStatus('No chats yet', 'Choose New chat to start.')
+      : chat.listFailed ? chatStatus('Couldn’t load chats', '', retry) : chatStatus('Loading chats…');
+  const details = firstMessage?.active ? '<div id="chat-first-message"></div>' : thread ? renderChatThread(chat, list, thread)
+    : chat.selected ? chat.error ? chatStatus('Couldn’t load chat', chat.error, button('Retry', 'chat-refresh'))
+      : chatStatus('Loading chat…') : chatStatus('Select a chat');
+  return `<section class="panel chat-layout" data-pane="${chat.pane}" aria-label="Chats">
+    <aside class="chat-history" aria-labelledby="chat-history-heading">
+      <header class="chat-history-heading"><h1 id="chat-history-heading">Chats</h1>
+        ${list ? button('New chat', 'chat-new', '', 'primary') + firstMessage.actions(list)
+          : '<button type="button" class="button button--primary" disabled>New chat</button>'}
+        <input id="chat-search" type="text" role="searchbox" inputmode="search" autocomplete="off"
+          aria-label="Search chats" placeholder="Search chats" value="${escape(chat.query)}"></header>
+      <div class="chat-history-scroll">${list && chat.listFailed
+        ? chatStatus('Couldn’t refresh chats', `Last updated ${time(chat.listUpdated)}.`, retry) : ''}
+        ${threads}</div>
+      ${actions.trim() ? `<div class="actions chat-history-actions">${actions}</div>` : ''}
+    </aside>
+    <section class="chat-detail" aria-label="Conversation">
+      ${chat.selected && !firstMessage?.active ? `<div class="chat-back">${button('‹ Chats', 'chat-back')}</div>` : ''}
+      ${details}
+    </section>
+  </section>`;
+}
+
+function renderChatThread(chat, list, thread) {
+  const agents = thread.members.filter(member => member.kind === 'agent');
+  const directAgent = thread.members.length === 2 && agents.length === 1 ? agents[0] : null;
+  const memberNames = ['You', ...thread.members.filter(member => member.id !== list.id).map(member => member.name)];
+  const memberSummary = memberNames.length > 4
+    ? `<details class="chat-members"><summary id="chat-member-summary">${escape(memberNames.slice(0, 3).join(' · '))} · +${memberNames.length - 3} more</summary>
+        <p>${escape(memberNames.join(' · '))}</p></details>`
+    : `<p>${escape(memberNames.join(' · '))}</p>`;
+  const posts = [...new Map([...chat.older, ...thread.posts].map(post => [post.id, post])).values()];
+  const key = chatDraftKey(currentChatDraftScope(), thread.chat.id);
+  const draft = getChatDraft(key);
+  const delivery = chatSends.get(key);
+  const pending = draft.operation && delivery === 'sending';
+  return `<header class="chat-heading"><h2 id="chat-detail-heading" tabindex="-1">${escape(thread.chat.title)}</h2>${memberSummary}
+      <details class="chat-more" data-thread="${escape(thread.chat.id)}"><summary id="chat-more-summary">More</summary>
+        ${button('Hide for me', 'chat-hide', thread.chat.id)}
+      </details></header>
+    ${chat.error ? chatStatus('Chat update failed', chat.error, button('Retry', 'chat-refresh')) : ''}
+    ${chat.historyRestore?.pending || chat.newPosts ? `<div class="actions chat-history-notice">
+      <span data-chat-status>${chat.historyRestore?.pending ? 'Restoring saved position…'
+        : `${chat.newPosts} new ${chat.newPosts === 1 ? 'post' : 'posts'}`}</span>
+      ${button('Jump to latest', 'chat-jump-latest')}</div>` : ''}
+    ${chat.positionNotice ? `<p class="chat-history-notice" data-chat-status>${escape(chat.positionNotice)}</p>` : ''}
+    <div class="chat-timeline" role="region" aria-label="Chat messages" data-thread="${escape(thread.chat.id)}" tabindex="0" id="chat-timeline">
+    ${chat.cursor && !chat.historyRestore?.pending ? button(chat.earlierFailed ? 'Retry earlier messages' : 'Earlier messages', 'chat-earlier') : ''}
+    ${chat.earlierFailed ? '<p class="subtext" data-chat-status>Couldn’t load earlier messages.</p>' : ''}
+    ${posts.map(post => renderChatPost(post, list.id, thread.chat.id)).join('')}
+    ${pending ? `<article class="chat-post">
+      <div class="chat-post-meta"><strong>You</strong><span>Sending…</span></div><p>${escape(draft.operation.body)}</p>
+    </article>` : posts.length ? '' : '<p class="subtext">No messages yet</p>'}
+    ${renderChatReplies(chat)}
     </div>
-    ${thread.replies.some(reply => reply.status !== 'succeeded') ? `<div class="chat-activity" role="status">${thread.replies.filter(reply => reply.status !== 'succeeded').map(reply =>
-      `${escape(reply.name)} · ${escape(({ queued: 'Queued', running: 'Working', failed: 'Reply failed', canceled: 'Reply interrupted' })[reply.status] ?? reply.status)}`).join(' · ')}</div>` : ''}
-    <form id="chat-composer" class="chat-composer">
-      ${chat.sendError ? `<p class="form-error" role="alert">${escape(chat.sendError)} Your draft is ready to retry.</p>` : ''}
-      <textarea id="chat-draft" name="body" rows="1" maxlength="20000" aria-label="Message" placeholder="Write a message or @mention someone" required>${escape(chat.draft)}</textarea>
+    <form id="chat-composer" class="chat-composer" aria-label="Compose a message">
+      <textarea id="chat-draft" data-chat-draft name="body" rows="1" maxlength="20000" aria-label="Message" placeholder="Write a message or @mention someone">\n${escape(draft.body)}</textarea>
       <div id="chat-mentions">${chatMentionChoices(chat)}</div>
+      <div id="chat-image-composer"></div><div id="chat-image-review" aria-live="polite"></div>
+      <p id="chat-draft-storage" class="subtext" role="status"${chatDraftStorageFailed(key) ? '' : ' hidden'}>Draft only available in this tab.</p>
+      ${draft.rejected ? '<p class="chat-delivery-error">Message wasn’t sent. Review the message and try again.</p>'
+        : delivery === 'checking' ? '<p class="subtext">Checking delivery…</p>'
+          : draft.operation && !delivery ? '<p class="chat-delivery-error">Delivery unconfirmed. Retry delivery to check for the original message.</p>' : ''}
+      ${draft.saved.length ? `<details id="chat-saved-revisions"><summary>Review failed message</summary>
+        ${draft.saved.map((message, index) => `<div class="chat-saved-revision">
+          <p>${escape(message.body)}</p><div class="actions">
+            ${button('Edit this message', 'chat-edit-revision', index)}${button('Discard this revision', 'chat-discard-revision', index)}
+          </div></div>`).join('')}
+      </details>` : ''}
       <div class="actions chat-send-actions">
-        ${directAgent && !directAgent.canReply ? `<span class="subtext">${escape(directAgent.name)} needs a conversation profile to reply.</span>`
-          : !directAgent && agents.length ? `<fieldset class="chat-ask"><legend>Ask agents to reply</legend>
-          ${agents.map(member =>
-            `<label><input type="checkbox" name="askAgents" value="${escape(member.id)}"${chat.asked.has(member.id) ? ' checked' : ''}${member.canReply ? '' : ' disabled'}>
+        ${directAgent ? `<p class="subtext">${escape(directAgent.name)} ${directAgent.canReply ? 'is asked to reply.' : 'needs a conversation profile to reply.'}</p>`
+          : agents.length ? `<fieldset class="chat-ask"><legend>Ask to reply</legend>
+          ${agents.map((member, index) =>
+            `<label><input id="chat-ask-${index}" type="checkbox" name="askAgents" value="${escape(member.id)}"${draft.asks.includes(member.id) ? ' checked' : ''}${member.canReply ? '' : ' disabled'}>
             ${escape(member.name)}${member.canReply ? '' : ' (no profile)'}</label>`).join('')}</fieldset>` : ''}
-        <button class="button button--primary" type="submit"${chat.sending ? ' disabled' : ''}>Send</button>
-      </div><p class="chat-shortcuts">Enter to send · Shift+Enter for a new line</p>
+        <button id="chat-discard-draft" class="button" type="button" data-action="chat-discard-draft"${hasChatDraft(draft) && !draft.operation ? '' : ' disabled'}>Discard draft</button>
+        <button id="chat-send" class="button button--primary" type="submit"${delivery || (!draft.operation && !draft.body.trim()) ? ' disabled' : ''}>
+          ${delivery === 'checking' ? 'Checking delivery…' : delivery === 'sending' ? 'Sending…'
+            : draft.operation ? 'Retry delivery' : draft.rejected ? 'Retry' : 'Send'}</button>
+      </div>
     </form>`;
-  return header('Chats', '', actions) + banner + (chat.storageError ? `<p role="status">${escape(chat.storageError)}</p>` : '')
-    + `<section class="panel chat-layout${chat.selected && !chat.mobileHistory ? ' chat-layout--selected' : ''}">
-    <aside aria-label="Chat history" class="chat-history"><div class="chat-history-tools">${button('New chat', 'chat-new', '', 'primary')}
-    <input id="chat-search" type="search" aria-label="Search chats" placeholder="Search chats" value="${escape(chat.query)}"></div>
-    ${threads}</aside><div class="chat-detail">${details}</div></section>`;
+}
+
+function renderChatPost(post, identity, threadId) {
+  const mine = post.kind === 'human' && post.author === identity;
+  return `<article class="chat-post" data-chat-post="${escape(post.id)}" data-post-id="${escape(post.id)}">
+    <div class="chat-post-meta"><strong>${escape(mine ? 'You' : post.authorName)}</strong>
+    ${mine ? '<span>Sent</span>' : post.kind === 'agent' ? '<span>Agent</span>' : ''}${chatTime(post.createdAt)}</div>
+    ${post.body ? `<p>${escape(post.body)}</p>` : ''}
+    ${(post.images ?? []).map(image => `<figure class="chat-post-image" data-post-image="${escape(image.id)}"
+      data-thread-id="${escape(threadId)}" data-image-name="${escape(image.fileName)}"
+      data-image-type="${escape(image.contentType)}" data-image-size="${escape(image.byteCount)}">
+      <img hidden alt="${escape(image.fileName)}"><figcaption>${escape(image.fileName)}</figcaption>
+      <a hidden target="_blank" rel="noopener">View full size</a> <a hidden download="${escape(image.fileName)}">Download</a>
+      <span role="status" class="subtext">Loading image…</span></figure>`).join('')}
+  </article>`;
 }
 
 function chatMentionChoices(chat) {
@@ -904,79 +1529,33 @@ function chatMentionChoices(chat) {
     button(`@${member.name}`, 'chat-mention', member.id)).join('')}</div>` : '';
 }
 
-function chatNewForm() {
+function openFirstChat(id) {
   const chat = state.chats;
-  const list = chat.list;
-  if (!list) return;
-  const saved = readChatDraft(chat, 'new');
-  const picker = (kind, title, participants) => `<fieldset class="assignment-picker"><legend>${title}</legend>
-    <div class="assignment-options">${participants.map(person => `<label class="assignment-option">
-      <input type="checkbox" name="${kind}" value="${escape(person.id)}"${saved[kind]?.includes(person.id) ? ' checked' : ''}><span>${escape(person.name)}</span></label>`).join('') ||
-      '<p class="subtext">No other participants available.</p>'}</div></fieldset>`;
-  openForm('New chat', [
-    field('title', 'Chat name (optional)', 'text', { maxLength: 160, value: saved.title }),
-    picker('people', 'Visible to people', list.people.filter(person => person.id !== list.id)),
-    picker('agents', 'Visible to agents', list.agents),
-    field('body', 'First message', 'textarea', { required: true, maxLength: 20000, value: saved.body }),
-  ], 'Send first message', async ({ title, body }) => {
-    const form = dialogBody.querySelector('form');
-    const values = new FormData(form);
-    const people = values.getAll('people');
-    const agents = values.getAll('agents');
-    if (!people.length && !agents.length) throw new Error('Choose at least one recipient.');
-    const name = title.trim() || [...list.people, ...list.agents]
-      .filter(person => people.includes(person.id) || agents.includes(person.id)).map(person => person.name).join(', ').slice(0, 160);
-    const payload = { title: name, body: body.trim(), people, agents };
-    const previous = readChatDraft(chat, 'new');
-    const signature = JSON.stringify(payload);
-    const operationId = previous.signature === signature && previous.operationId ? previous.operationId : crypto.randomUUID();
-    writeChatDraft(chat, 'new', { title, body, people, agents, signature, operationId });
-    const { id } = await chatRequest('', { ...payload, operationId });
-    writeChatDraft(chat, 'new', null);
-    dialog.close();
-    chat.query = '';
-    await selectChat(id);
-  });
-  const form = dialogBody.querySelector('form');
-  const persist = () => {
-    const values = new FormData(form);
-    const draft = { title: values.get('title'), body: values.get('body'), people: values.getAll('people'), agents: values.getAll('agents') };
-    const previous = readChatDraft(chat, 'new');
-    writeChatDraft(chat, 'new', { ...draft, signature: previous.signature, operationId: previous.operationId });
-  };
-  form.addEventListener('input', persist);
-  form.addEventListener('change', persist);
-  form.querySelector('input[type=checkbox]')?.focus();
+  if (chat.firstMessage) {
+    chat.pane = 'detail';
+    chat.focusHeading = false;
+    chat.focusComposer = null;
+    chat.firstMessage.open(id);
+  }
 }
 
-function hideChat(id) {
-  const chat = state.chats;
-  const thread = chat.thread;
-  if (!thread || id !== chat.selected || chat.sending?.selected === id) return;
-  const title = thread.chat.title;
-  const people = thread.members.map(member => member.name).join(', ');
-  confirmAction(`Hide ${title} for me?`,
-    `${people} will keep their history. This clears your draft. The chat returns when another participant posts.`,
-    'Hide for me', async () => {
-      const result = await chatRequest(`/${id}/hide`, { lastSeen: thread.posts.at(-1)?.id ?? null, operationId: crypto.randomUUID() });
-      if (result.visible) {
-        if (state.chats === chat && chat.selected === id) {
-          await refreshChats();
-          toast('New activity kept this chat visible. Your draft is still here.');
-        }
-        return;
-      }
-      const threads = chat.list?.threads ?? [];
-      const index = threads.findIndex(item => item.id === id);
-      const next = threads[index + 1]?.id ?? (index > 0 ? threads[index - 1]?.id : '') ?? '';
-      writeChatDraft(chat, id, null);
-      if (state.chats === chat && chat.selected === id) {
-        chat.draft = '';
-        chat.asked.clear();
-        chat.retry = null;
-        await selectChat(next);
-      }
-    });
+function setupFirstMessage(chat, list) {
+  const request = chatRequester();
+  const view = state.view;
+  return new FirstMessage({
+    imageScope: currentChatDraftScope(),
+    scope: `${state.view === 'chat' ? state.chatGuest.company : state.companyId}:${list.id}`,
+    request,
+    escape,
+    back: resumeId => showChatHistory(resumeId ?? ''),
+    render,
+    sizeDraft: sizeChatDraft,
+    navigate: (id, active) => {
+      if (state.chats !== chat || state.view !== view) return;
+      if (active) selectChat(id, true);
+      else refreshChats();
+    },
+  });
 }
 
 function chatPersonForm() {
@@ -2857,8 +3436,14 @@ function clearReviewer() {
 function selectView(view) {
   if (!Object.hasOwn(views, view)) return;
   const leavingReviewer = ['approvals', 'chat'].includes(state.view) && !['approvals', 'chat'].includes(view);
+  if (state.view !== view) saveChatReadingPosition($('.chat-timeline'));
   if ((state.view === 'chat') !== (view === 'chat')) state.chats = chatState();
+  if (state.view !== view && isChatView(state.view)) {
+    state.chats.firstMessage?.close();
+    state.chats.focusComposer = null;
+  }
   if (state.view !== view && dialog.open) dialog.close();
+  if (state.view !== view && chatHideDialog.open) chatHideDialog.close();
   state.view = view;
   if (location.hash !== `#${view}`) history.pushState(null, '', `#${view}`);
   render();
@@ -2873,12 +3458,12 @@ function selectView(view) {
 }
 
 const actions = {
-  'chat-new': chatNewForm,
-  'chat-hide': hideChat,
-  'chat-refresh': refreshChats,
-  'chat-clear-search': () => { state.chats.query = ''; render(); $('#chat-search')?.focus(); },
-  'chat-history': () => { state.chats.mobileHistory = true; render(); $('#chat-search')?.focus(); },
+  'chat-new': () => openFirstChat(),
+  'chat-resume-first': id => openFirstChat(id),
   'chat-sign-out': () => {
+    void clearChatImages(currentChatDraftScope());
+    clearChatDraftScope(currentChatDraftScope());
+    state.chats.firstMessage?.clear();
     state.chatGuest = { token: '', company: null };
     state.chats = chatState();
     sessionStorage.removeItem('ai-studio-chat-token');
@@ -2886,31 +3471,92 @@ const actions = {
   },
   'chat-add-person': chatPersonForm,
   'chat-select': selectChat,
+  'chat-back': () => showChatHistory(),
+  'chat-refresh': refreshChats,
+  'chat-retry-list': async () => {
+    await refreshChatList(state.chats, chatRequester());
+    if (document.activeElement === document.body) $('#chat-search')?.focus({ preventScroll: true });
+  },
+  'chat-clear-search': () => {
+    state.chats.query = '';
+    state.chats.historyScroll = 0;
+    render();
+    $('#chat-search')?.focus({ preventScroll: true });
+  },
+  'chat-jump-latest': () => {
+    const chat = state.chats;
+    chat.historyRestore = { thread: chat.selected, position: { follow: true }, pending: false };
+    chat.newPosts = 0;
+    chat.positionNotice = '';
+    saveChatDraft(chatPositionKey(chat.selected), null);
+    render();
+    $('#chat-timeline')?.focus({ preventScroll: true });
+  },
+  'chat-send-text': () => sendChatDraft(true),
+  'chat-edit-images': () => {
+    const key = activeChatDraftKey();
+    storeChatDraft(key, { ...getChatDraft(key), editingImages: true });
+    syncExistingImageDraft();
+    $('#chat-draft')?.focus();
+  },
+  'chat-discard-draft': () => {
+    const key = chatDraftKey(currentChatDraftScope(), state.chats.selected);
+    if (getChatDraft(key).operation) return;
+    saveChatDraft(key, null);
+    void existingChatImages()?.clear();
+    state.chats.mention = null;
+    render();
+    $('#chat-draft')?.focus();
+  },
+  'chat-edit-revision': index => changeSavedChatRevision(Number(index), true),
+  'chat-discard-revision': index => changeSavedChatRevision(Number(index), false),
+  'chat-hide': hideChat,
+  'chat-cancel-reply': id => controlChatReply(id, 'cancel'),
+  'chat-retry-reply': id => controlChatReply(id, 'retry'),
   'chat-mention': (id) => {
     const chat = state.chats;
     const member = chat.thread?.members.find(person => person.id === id);
     const input = $('#chat-draft');
     if (!chat.mention || !member || !input) return;
-    const prefix = `${chat.draft.slice(0, chat.mention.start)}@${member.name} `;
-    chat.draft = prefix + chat.draft.slice(chat.mention.end);
+    const prefix = `${input.value.slice(0, chat.mention.start)}@${member.name} `;
+    input.value = prefix + input.value.slice(chat.mention.end);
+    editChatDraft({ body: input.value, mentions: { ...getChatDraft(activeChatDraftKey()).mentions, [member.name]: member.id } });
     chat.mention = null;
-    input.value = chat.draft;
-    saveChatDraft(chat);
-    sizeChatDraft();
+    sizeChatDraft(input);
     $('#chat-mentions').innerHTML = '';
     input.focus();
     input.setSelectionRange(prefix.length, prefix.length);
   },
   'chat-earlier': async () => {
     const chat = state.chats;
-    const selected = chat.selected;
-    const cursor = chat.cursor;
-    if (!cursor) return;
-    const page = await chatRequest(`/${selected}?before=${encodeURIComponent(cursor)}`);
-    if (state.chats !== chat || chat.selected !== selected || chat.cursor !== cursor) return;
-    chat.older = [...page.posts, ...chat.older];
-    chat.cursor = page.older;
-    render();
+    const { selected, cursor } = chat;
+    if (!cursor || chat.earlierRequest || chat.historyRestore?.pending) return;
+    const load = {};
+    chat.earlierRequest = load;
+    const current = () => state.chats === chat && chat.earlierRequest === load;
+    try {
+      const page = await chatRequest(`/${selected}?before=${encodeURIComponent(cursor)}`);
+      if (!current()) return;
+      const position = chatReadingPosition($('#chat-timeline'), true);
+      chat.older = [...page.posts, ...chat.older];
+    for (const reply of page.replySnapshots ?? []) {
+        const known = chat.olderReplies.get(reply.turnId);
+        if (!known || known.sequence <= reply.sequence) chat.olderReplies.set(reply.turnId, reply);
+      }
+      chat.cursor = page.older;
+      chat.earlierFailed = false;
+      chat.historyRestore = { thread: selected, position, pending: false };
+    } catch {
+      if (current()) chat.earlierFailed = true;
+    } finally {
+      if (current()) {
+        chat.earlierRequest = null;
+        if (chatIsCurrent(chat)) {
+          render();
+          if (document.activeElement === document.body) $('#chat-timeline')?.focus({ preventScroll: true });
+        }
+      }
+    }
   },
   'refresh-activity': refreshActivity,
   'activity-tab': (tab) => { if (Object.hasOwn(activityTabs, tab)) { state.activity.tab = tab; render(); } },
@@ -3087,7 +3733,7 @@ document.addEventListener('click', async (event) => {
 });
 
 document.addEventListener('keydown', (event) => {
-  if (event.key === 'Enter' && event.target.id === 'chat-draft') {
+  if (event.key === 'Enter' && event.target.matches('[data-chat-draft]')) {
     // IME confirmation can arrive after compositionend with isComposing already false.
     if (event.defaultPrevented || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey ||
         event.isComposing || event.keyCode === 229) return;
@@ -3104,10 +3750,10 @@ document.addEventListener('keydown', (event) => {
 
 document.addEventListener('change', (event) => {
   if (event.target.matches('#chat-composer [name=askAgents]')) {
-    const asked = state.chats.asked;
-    if (event.target.checked) asked.add(event.target.value);
-    else asked.delete(event.target.value);
-    saveChatDraft(state.chats);
+    const key = chatDraftKey(currentChatDraftScope(), state.chats.selected);
+    const { asks } = getChatDraft(key);
+    const { value, checked } = event.target;
+    editChatDraft({ asks: checked ? [...new Set([...asks, value])] : asks.filter(id => id !== value) });
     return;
   }
   if (event.target.matches('#issue-filters select')) {
@@ -3132,18 +3778,38 @@ document.addEventListener('change', (event) => {
   refresh();
 });
 
+content.addEventListener('scroll', event => {
+  if (event.target.matches('.chat-history-scroll') && event.target.clientHeight) state.chats.historyScroll = event.target.scrollTop;
+  if (event.target.matches('.chat-timeline')) {
+    const chat = state.chats;
+    saveChatReadingPosition(event.target);
+    if (chat.newPosts && chatReadingPosition(event.target)?.follow) {
+      chat.newPosts = 0;
+      render();
+    }
+  }
+}, true);
+window.addEventListener('storage', event => {
+  const scope = currentChatDraftScope();
+  if (scope && ['chat', 'inbox'].includes(state.view) &&
+      (!event.key || (event.key.startsWith(scope) && event.key.endsWith(':draft')))) render();
+});
+window.addEventListener('resize', sizeChatLayout);
+window.addEventListener('pagehide', () => saveChatReadingPosition($('#chat-timeline')));
+window.visualViewport?.addEventListener('resize', sizeChatLayout);
+
 document.addEventListener('input', event => {
   if (event.target.id === 'chat-search') {
     state.chats.query = event.target.value;
+    state.chats.historyScroll = 0;
     render();
     return;
   }
   if (event.target.id !== 'chat-draft') return;
   const chat = state.chats;
   const input = event.target;
-  chat.draft = input.value;
-  saveChatDraft(chat);
-  sizeChatDraft();
+  editChatDraft({ body: input.value });
+  sizeChatDraft(input);
   const partial = /(?:^|\s)@([^@\n]{0,100})$/.exec(input.value.slice(0, input.selectionStart));
   chat.mention = partial ? { start: input.selectionStart - partial[1].length - 1,
     end: input.selectionStart, query: partial[1].trimStart().toLowerCase() } : null;
@@ -3159,43 +3825,7 @@ document.addEventListener('submit', async (event) => {
   }
   if (event.target.id === 'chat-composer') {
     event.preventDefault();
-    const chat = state.chats;
-    const selected = chat.selected;
-    const message = chat.draft.trim();
-    if (!message || chat.sending) return;
-    const payload = { body: message, askAgents: [...chat.asked].sort() };
-    const signature = JSON.stringify(payload);
-    const retry = chat.retry?.signature === signature ? chat.retry : { signature, operationId: crypto.randomUUID() };
-    chat.retry = retry;
-    chat.sending = { selected };
-    chat.sendError = '';
-    saveChatDraft(chat);
-    render();
-    try {
-      await chatRequest(`/${selected}`, { ...payload, operationId: retry.operationId });
-      if (state.chats === chat && chat.selected === selected) {
-        if (JSON.stringify({ body: chat.draft.trim(), askAgents: [...chat.asked].sort() }) === signature) {
-          chat.draft = '';
-          chat.mention = null;
-          chat.asked.clear();
-        }
-        if (chat.retry?.operationId === retry.operationId) chat.retry = null;
-        saveChatDraft(chat);
-        await refreshChats();
-      } else if (state.chats === chat) {
-        const saved = readChatDraft(chat, selected);
-        if (saved.retry?.operationId === retry.operationId) {
-          delete saved.retry;
-          const unchanged = JSON.stringify({ body: saved.text?.trim(), askAgents: (saved.asks ?? []).sort() }) === signature;
-          writeChatDraft(chat, selected, unchanged ? null : saved);
-        }
-      }
-    } catch (error) {
-      if (state.chats === chat && chat.selected === selected) chat.sendError = error.message;
-    } finally {
-      chat.sending = null;
-      if (state.chats === chat) render();
-    }
+    await sendChatDraft();
     return;
   }
   if (event.target.id === 'reviewer-form') {
@@ -3235,6 +3865,11 @@ dialog.addEventListener('close', () => {
 });
 window.addEventListener('popstate', () => selectView(viewForHash()));
 window.setInterval(() => { if (!document.hidden && (!state.authRequired || ['approvals', 'chat'].includes(state.view))) refresh(); }, 2_500);
-document.addEventListener('visibilitychange', () => { if (!document.hidden && (!state.authRequired || state.view === 'approvals')) refresh(); });
+window.setInterval(() => {
+  const chat = state.chats;
+  if (!document.hidden && ['inbox', 'chat'].includes(state.view) && chat.selected &&
+      (chat.reconnecting || visibleChatReplies(chat).some(activeChatReply))) refreshChats(true);
+}, 600);
+document.addEventListener('visibilitychange', () => { if (!document.hidden && (!state.authRequired || ['approvals', 'chat'].includes(state.view))) refresh(); });
 if (location.hash === '#context') history.replaceState(null, '', '#organization');
 refresh();

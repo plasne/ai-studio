@@ -35,7 +35,7 @@ internal static class GatewayProtocol
         !path.Any(char.IsControl);
 
     public static bool IsClusterPath(string path) => path is
-        "/api/cluster/snapshot" or "/api/cluster/transfer" or "/api/cluster/operations" or "/api/cluster/runner";
+        "/api/cluster/snapshot" or "/api/cluster/transfer" or "/api/cluster/operations" or "/api/cluster/runner" or "/api/cluster/chat-image";
 
     public static bool IsRunnerPath(string path) =>
         path.StartsWith("/api/relay/", StringComparison.Ordinal) ||

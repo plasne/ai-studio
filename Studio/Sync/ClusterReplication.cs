@@ -112,7 +112,10 @@ public sealed partial class Cluster
         await using (var transaction = await connection.BeginTransactionAsync(ct))
         {
             if (response.Data is { } rows)
+            {
+                await CopyChatImagesAsync(connection, transaction, rows, masterOrigin, ct);
                 await InstallAsync(connection, transaction, new SyncImage(response.Revision ?? "", rows), ct);
+            }
             var updated = (await Sql.OneAsync(connection, transaction, """
                 UPDATE sync_identity SET master_id=$1,epoch=$2,last_synced_at=now(),synced_revision=$3,
                   handoff=NULL,cluster_id=$4,master_origin=$5 WHERE singleton RETURNING *
