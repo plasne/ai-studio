@@ -1,0 +1,328 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chats · Issue 1 design study</title>
+<style>
+:root{--control-border:#71877d}
+*{box-sizing:border-box}body{margin:auto;max-width:1176px;padding:32px;background:#f0f3ef;color:#192c29;font:16px/1.5 system-ui}
+header{border-bottom:1px solid #bdccc4;padding-bottom:20px}h1,h2,p{margin:0}h1{font-size:32px;letter-spacing:-1px}h2{font-size:21px;letter-spacing:-.4px;margin:32px 0 12px}
+small,time{font-size:14px;color:#50645e;font-weight:400}label{font:bold 12px monospace;color:#176453;letter-spacing:1px}
+section{display:grid;grid-template-columns:292px 1fr;background:white;border:1px solid #bccbc3;border-radius:16px;overflow:hidden;box-shadow:0 6px 16px #142a2808}
+aside{border-right:1px solid #ccd8d1;background:#fbfcfa}
+main,aside,article{min-width:0;overflow-wrap:anywhere}
+main{display:flex;flex-direction:column;position:relative}
+nav,.bar{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+nav{padding:16px;border-bottom:1px solid #dce5de;font-size:18px}
+b,i{display:inline-flex;align-items:center;padding:0 12px;min-height:44px;font:600 14px system-ui;border:1px solid var(--control-border);border-radius:10px;background:white}
+i{background:#155c4c;color:white;border:0}
+.search,.field{margin:16px;padding:10px 12px;border:1px solid var(--control-border);border-radius:9px;color:#50645e;background:white}
+.row{padding:14px 16px;border-top:1px solid #dce5de;font-size:15px}
+.active{background:#dcf1e7;box-shadow:inset 4px 0 #155c4c}
+article{padding:20px 24px;flex:1}
+p+p,article div+p{margin-top:16px}time{margin-left:6px}
+footer{margin:12px 20px 20px;border-radius:14px;border:1px solid var(--control-border);padding:12px}
+footer p{padding:8px 0 20px}footer .bar{margin-top:8px}
+.hint{color:#155c4c;font-size:14px;background:#eaf5ef;padding:10px 12px;border-radius:8px}
+.fail{background:#fff0e9;color:#912f21}
+.note{padding:12px 4px;color:#39534a;font-size:15px}
+.back{display:none}
+.shade{position:absolute;inset:0;background:#142a2877;display:grid;place-items:center;padding:12px}
+.box{max-width:380px;background:white;padding:20px;border-radius:14px}
+.box .bar{margin-top:20px}.focus{outline:3px solid #1559ae;outline-offset:2px}
+.thumb{display:inline-block;background:linear-gradient(135deg,#efd8a9 50%,#247964 50%);width:44px;height:44px;border-radius:6px;vertical-align:middle;margin-right:8px}
+@media(max-width:823px){body{padding:12px}section{display:block}aside,.browse main{display:none}.browse aside,.back{display:block}article,nav{padding:12px}footer{margin:10px}main:has(.shade){min-height:440px}.back{font-size:14px;color:#155c4c;padding:12px 12px 0;font-weight:bold}h1{font-size:26px}}
+</style>
+<header>
+<label>AI STUDIO / 01 &nbsp; • &nbsp; UX PROPOSAL</label>
+<h1>From first message to follow-up</h1>
+Static design frames · Resize below 824 px for the single-pane flow. Names and messages are illustrative.</header>
+<h2>01   /   Start with an audience</h2>
+<section class="">
+<aside>
+<nav>
+<strong>Chats</strong>
+<i>＋ New chat</i>
+</nav>
+<div class="search">Search chats</div>
+<article>
+<strong>No chats yet</strong>
+<br>Choose New chat to start.</article>
+</aside>
+<main>
+<div class="back">‹ Chats</div>
+<nav>New chat <small>Draft saved on this device</small>
+</nav>
+<article>
+<strong>Visible to</strong>
+<div class="bar">
+<b>Jo ×</b>
+<b>Editor · Agent ×</b>
+<b>Scout · Agent ×</b>
+<b>＋ Add</b>
+</div>
+<p>Chat name · optional</p>
+<div class="field">Launch brief</div>
+<div class="hint">Everyone here can read the message. Only Editor is asked to reply.</div>
+</article>
+<footer>
+<small>Ask to reply · Editor ▾</small>
+<p>
+<span class="thumb">
+</span>brief.png · Ready <b>Remove</b>
+<br>Does this headline work?</p>
+<div class="bar">
+<b>＋ Image</b>
+<i>Send ↑</i>
+</div>
+</footer>
+</main>
+</section>
+<div class="note">New chat opens a draft. Pick people and agents, then choose who should respond. Send creates and selects the thread. On narrow screens start from the Chats header in 02.</div>
+<h2>02   /   Find the right thread</h2>
+<section class="browse">
+<aside>
+<nav>
+<strong>Chats</strong>
+<i>＋ New chat</i>
+</nav>
+<div class="search">Search chats</div>
+<div class="row active">
+<div class="bar">
+<strong>Launch brief</strong>
+<time>10:42</time>
+</div>
+<small>Jo · Editor · Scout</small>
+<br>Keep the date in the heading.</div>
+<div class="row">
+<div class="bar">
+<strong>Launch brief</strong>
+<time>Tue</time>
+</div>
+<small>Alex · Scout</small>
+<br>Which markets go first?</div>
+<div class="row">
+<div class="bar">
+<strong>Weekly notes</strong>
+<time>Dec 3</time>
+</div>
+<small>Jo</small>
+<br>Draft · Can we move the demo?</div>
+</aside>
+<main>
+<div class="back">‹ Chats</div>
+<nav>
+<strong>Launch brief<br><small>You · Jo · Editor · Scout</small>
+</strong>
+<b>More ⋯</b>
+</nav>
+<article>
+<p>
+<strong>You</strong>
+<time>10:40</time>
+<br>Does this headline work?<br><span class="thumb">
+</span>brief.png</p>
+<p>
+<strong>Editor · Agent</strong>
+<time>10:41</time>
+<br>Yes. Lead with the launch date.</p>
+<p>
+<strong>Jo</strong>
+<time>10:42</time>
+<br>Keep the date in the heading.</p>
+</article>
+<footer>
+<small>Ask to reply · Editor, Scout ▾</small>
+<p>Can you suggest a shorter version?</p>
+<div class="bar">
+<b>＋ Image</b>
+<i>Send ↑</i>
+</div>
+</footer>
+</main>
+</section>
+<div class="note">Search by title, participant or latest preview. The stripe marks selection. On narrow screens tap the first row to open 03. Back restores search, focus and scroll.</div>
+<h2>03   /   Follow a reply</h2>
+<section class="">
+<aside>
+<nav>
+<strong>Chats</strong>
+<i>＋ New chat</i>
+</nav>
+<div class="search">Search chats</div>
+<div class="row active">
+<div class="bar">
+<strong>Launch brief</strong>
+<time>10:42</time>
+</div>
+<small>Jo · Editor · Scout</small>
+<br>Keep the date in the heading.</div>
+<div class="row">
+<div class="bar">
+<strong>Launch brief</strong>
+<time>Tue</time>
+</div>
+<small>Alex · Scout</small>
+<br>Which markets go first?</div>
+<div class="row">
+<div class="bar">
+<strong>Weekly notes</strong>
+<time>Dec 3</time>
+</div>
+<small>Jo</small>
+<br>Draft · Can we move the demo?</div>
+</aside>
+<main>
+<div class="back">‹ Chats</div>
+<nav>
+<strong>Launch brief<br><small>You · Jo · Editor · Scout</small>
+</strong>
+<b>More ⋯</b>
+</nav>
+<article>
+<p>
+<strong>Jo</strong>
+<time>10:42</time>
+<br>Keep the date in the heading.</p>
+<p>
+<strong>You</strong>
+<time>10:43</time>
+<br>Can you suggest a shorter version?</p>
+<p>
+<strong>Editor · Agent</strong>
+<time>10:43</time>
+<br>Try “March 4 · Early access opens” ▍</p>
+<p class="hint">Editor · Responding &nbsp; / &nbsp; Scout · Queued</p>
+</article>
+<footer>
+<small>Ask to reply · None ▾</small>
+<p>Write a message</p>
+<div class="bar">
+<b>＋ Image</b>
+<i>Send ↑</i>
+</div>
+</footer>
+</main>
+</section>
+<div class="note">This send asked both agents. New replies follow only at the bottom. While reading earlier posts, use Jump to latest. Activity describes public events only.</div>
+<h2>04   /   Recover without resending</h2>
+<section class="">
+<aside>
+<nav>
+<strong>Chats</strong>
+<i>＋ New chat</i>
+</nav>
+<div class="search">Search chats</div>
+<div class="row active">
+<div class="bar">
+<strong>Launch brief</strong>
+<time>10:42</time>
+</div>
+<small>Jo · Editor · Scout</small>
+<br>Keep the date in the heading.</div>
+<div class="row">
+<div class="bar">
+<strong>Launch brief</strong>
+<time>Tue</time>
+</div>
+<small>Alex · Scout</small>
+<br>Which markets go first?</div>
+<div class="row">
+<div class="bar">
+<strong>Weekly notes</strong>
+<time>Dec 3</time>
+</div>
+<small>Jo</small>
+<br>Draft · Can we move the demo?</div>
+</aside>
+<main>
+<div class="back">‹ Chats</div>
+<nav>
+<strong>Launch brief<br><small>You · Jo · Editor · Scout</small>
+</strong>
+<b>More ⋯</b>
+</nav>
+<article>
+<p>
+<strong>Jo</strong>
+<time>10:42</time>
+<br>Keep the date in the heading.</p>
+<p class="hint fail">Message wasn’t sent. Your draft is saved.</p>
+</article>
+<footer>
+<small>Ask to reply · Editor ▾</small>
+<p>Can you suggest a shorter version?</p>
+<div class="bar">
+<b>＋ Image</b>
+<i>Retry ↑</i>
+</div>
+</footer>
+</main>
+</section>
+<div class="note">Retry follows a confirmed failure. If delivery is uncertain, show Checking delivery and reconcile the original request before offering another action.</div>
+<h2>05   /   Confirm the scope</h2>
+<section class="">
+<aside>
+<nav>
+<strong>Chats</strong>
+<i>＋ New chat</i>
+</nav>
+<div class="search">Search chats</div>
+<div class="row active">
+<div class="bar">
+<strong>Launch brief</strong>
+<time>10:42</time>
+</div>
+<small>Jo · Editor · Scout</small>
+<br>Keep the date in the heading.</div>
+<div class="row">
+<div class="bar">
+<strong>Launch brief</strong>
+<time>Tue</time>
+</div>
+<small>Alex · Scout</small>
+<br>Which markets go first?</div>
+<div class="row">
+<div class="bar">
+<strong>Weekly notes</strong>
+<time>Dec 3</time>
+</div>
+<small>Jo</small>
+<br>Draft · Can we move the demo?</div>
+</aside>
+<main>
+<div class="back">‹ Chats</div>
+<nav>
+<strong>Launch brief<br><small>You · Jo · Editor · Scout</small>
+</strong>
+<b>More ⋯</b>
+</nav>
+<article>
+<p>
+<strong>Jo</strong>
+<time>10:42</time>
+<br>Keep the date in the heading.</p>
+</article>
+<footer>
+<small>Ask to reply · None ▾</small>
+<p>Write a message</p>
+<div class="bar">
+<b>＋ Image</b>
+<i>Send ↑</i>
+</div>
+</footer>
+<div class="shade">
+<div class="box">
+<strong>Hide “Launch brief” for me?</strong>
+<br><small>Jo · Editor · Scout · Today 10:42</small>
+<p>Hides this chat in your sessions and clears your unsent draft. Everyone keeps the shared history. A new message from another member brings the chat back to your list.</p>
+<div class="bar">
+<b class="focus">Cancel</b>
+<i>Hide for me</i>
+</div>
+</div>
+</div>
+</main>
+</section>
+<div class="note">More → Hide for me. Cancel receives focus first. After hiding, move to a remaining chat or show the appropriate empty state.</div>
+</html>
