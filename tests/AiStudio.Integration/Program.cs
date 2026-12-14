@@ -360,6 +360,7 @@ try
         return state.Text("masterOrigin").StartsWith(gatewayOrigin + "/peers/", StringComparison.Ordinal) &&
             master.Records("work").Any(item => item.Id() == gatewayDraft.Id()) ? master : default;
     });
+    await ChatImageUploadScenario.VerifyGatewayAsync(first, second, gatewayOrigin);
     await VerifyConversationAsync(second, companyPath, roleId, "Can the follower answer through the gateway?",
         expectedWorkCount: (await second.CallAsync(companyPath)).Records("work").Count());
     var movedThroughGateway = await first.CallAsync("/sync/promote", new { });

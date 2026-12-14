@@ -41,6 +41,13 @@ internal sealed class ChatApi(NpgsqlDataSource database)
                 Require(isOperator, 403, "Only the operator can add people.");
                 result = await AddPersonAsync(conn, tx, company, body, ct);
             }
+            else if (parts[3] == "image-uploads")
+            {
+                var destination = ChatImageUploads.ReadDestination(body);
+                if (destination.Kind == "thread")
+                    await RequireMemberAsync(conn, tx, company, destination.Id, identity, false, ct);
+                result = await ChatImageUploads.RouteAsync(conn, tx, company, identity.Id, destination, body, ct);
+            }
             else
             {
                 var thread = Id(parts[3], "Chat");
