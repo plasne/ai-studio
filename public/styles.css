@@ -104,6 +104,10 @@ h3 {font-size:15px; font-weight:680}
 .chat-back {display:none}
 .chat-heading h2:focus-visible {outline-offset:4px}
 .chat-heading p {margin-top:4px}
+.chat-more summary {width:fit-content; min-height:44px; padding-block:10px; cursor:pointer}
+.chat-more > .button {margin-top:6px}
+#chat-hide-form {padding:18px; overflow-wrap:anywhere}
+#chat-hide-error:empty {margin:0}
 .chat-members summary {width:fit-content; min-height:44px; padding-block:12px; cursor:pointer; color:var(--brand)}
 .chat-detail > .chat-state {overflow:auto}
 .chat-state {padding:16px; overflow-wrap:anywhere}

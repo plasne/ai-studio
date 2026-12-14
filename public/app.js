@@ -7,6 +7,7 @@ const content = $('#content');
 const issueResetStatus = $('#issue-reset-status');
 const dialog = $('#dialog');
 const dialogBody = $('#dialog-body');
+const chatHideDialog = $('#chat-hide-dialog');
 const views = { work: 'Work', activity: 'Activity', approvals: 'Approvals', organization: 'Organization', agents: 'Agents', inbox: 'Chats', chat: 'Chats', runners: 'Runners' };
 const contextScopes = ['scopeAgentId', 'scopeDepartmentId', 'scopeTeamId', 'scopeRoleId'];
 const contextKinds = { memory: 'Memory', wiki: 'Wiki', policy: 'Policy', reference: 'Reference', prompt: 'Prompt' };
@@ -140,6 +141,7 @@ function saveCompany(id) {
     state.activity = activityState();
     state.trackerIssues = null;
     state.chats = chatState();
+    if (chatHideDialog.open) chatHideDialog.close();
   }
   state.companyId = id;
   if (id) localStorage.setItem('ai-studio-company', id);
@@ -255,6 +257,8 @@ function render() {
     const chatFocused = focused?.id === 'chat-draft';
     const firstMessageFocused = focused?.closest('.chat-first-message');
     const chatSearchFocused = focused?.id === 'chat-search';
+    const chatMoreFocused = focused?.id === 'chat-more-summary';
+    const previousMore = content.querySelector('.chat-more');
     const timeline = content.querySelector('.chat-timeline');
     const readingPosition = chatReadingPosition(timeline);
     const openMembers = content.querySelector('.chat-members')?.open;
@@ -281,6 +285,11 @@ function render() {
     }
     const history = content.querySelector('.chat-history-scroll');
     if (history) history.scrollTop = state.chats.historyScroll;
+    const more = content.querySelector('.chat-more');
+    if (more && more.dataset.thread === previousMore?.dataset.thread) {
+      more.open = previousMore.open;
+      if (chatMoreFocused) more.querySelector('summary').focus({ preventScroll: true });
+    }
     const updatedTimeline = content.querySelector('.chat-timeline');
     if (updatedTimeline) {
       const sameThread = updatedTimeline.dataset.thread === timeline?.dataset.thread;
@@ -737,7 +746,7 @@ function chatState() {
   return { list: null, selected: '', thread: null, pane: 'history', historyScroll: 0, focusHeading: false,
     query: '', listUpdated: null, listFailed: false, listPending: false,
     mention: null, older: [], cursor: null, error: '', detailRequest: null, historyRestore: null,
-    earlierRequest: null, earlierFailed: false, newPosts: 0 };
+    earlierRequest: null, earlierFailed: false, newPosts: 0, hideEpoch: 0 };
 }
 
 function chatDraftKey(scope, thread) {
@@ -993,9 +1002,10 @@ async function refreshChats() {
 async function refreshChatList(chat, request) {
   if (chat.listPending) return;
   chat.listPending = true;
+  const hideEpoch = chat.hideEpoch;
   try {
     const list = await request();
-    if (state.chats !== chat) return;
+    if (state.chats !== chat || chat.hideEpoch !== hideEpoch) return;
     chat.list = list;
     const scope = currentChatDraftScope();
     for (const [id, cursor] of Object.entries(list.hiddenThrough ?? {})) {
@@ -1110,6 +1120,100 @@ function selectChat(id, focusComposer = false) {
   render();
   if (chat.thread) return;
   return refreshChats();
+}
+
+function moveAfterHide(chat, id, previous) {
+  const visible = new Set(chat.list.threads.map(item => item.id));
+  const index = previous.findIndex(item => item.id === id);
+  const next = previous.slice(index + 1).find(item => visible.has(item.id));
+  const prior = index >= 0 && previous.slice(0, index).reverse().find(item => visible.has(item.id));
+  const successor = (next || prior || chat.list.threads[0])?.id ?? '';
+  if (successor) selectChat(successor);
+  else Object.assign(chat, { selected: '', thread: null, older: [], cursor: null, pane: 'history', detailRequest: null });
+}
+
+function focusChatAfterHide(chat) {
+  const row = [...content.querySelectorAll('.chat-list-item')].find(item => item.dataset.value === chat.selected);
+  (row ?? content.querySelector('[data-action="chat-new"]'))?.focus();
+}
+
+function hideChat(id) {
+  const chat = state.chats;
+  const thread = chat.thread;
+  if (id !== chat.selected || thread?.chat.id !== id || chatSends.has(activeChatDraftKey())) return;
+
+  const form = $('#chat-hide-form');
+  const cancel = $('#chat-hide-cancel');
+  const submit = $('#chat-hide-submit');
+  const title = $('#chat-hide-title');
+  const error = $('#chat-hide-error');
+  const lastSeen = thread.posts.at(-1)?.id ?? null;
+  let pending = false;
+  title.textContent = `Hide “${thread.chat.title}” for me?`;
+  $('#chat-hide-members').textContent = thread.members.map(member => member.name).join(', ');
+  $('#chat-hide-activity').textContent = `Latest activity · ${time(thread.chat.updatedAt)}`;
+  error.textContent = '';
+  submit.textContent = 'Hide for me';
+  const restoreFocus = () => {
+    if (state.chats !== chat || !['inbox', 'chat'].includes(state.view)) return;
+    if (chat.selected === id) $('#chat-more-summary')?.focus();
+    else focusChatAfterHide(chat);
+  };
+  cancel.onclick = () => {
+    chatHideDialog.close();
+    restoreFocus();
+  };
+  chatHideDialog.oncancel = event => {
+    event.preventDefault();
+    if (!pending) cancel.click();
+  };
+  chatHideDialog.onkeydown = event => {
+    if (event.key !== 'Tab') return;
+    const from = event.shiftKey ? cancel : submit;
+    if (pending || document.activeElement === from) {
+      event.preventDefault();
+      if (!pending) (event.shiftKey ? submit : cancel).focus();
+    }
+  };
+  form.onsubmit = async event => {
+    event.preventDefault();
+    if (pending || state.chats !== chat) return;
+    pending = true;
+    cancel.disabled = submit.disabled = true;
+    error.textContent = '';
+    submit.textContent = 'Hiding…';
+    title.focus();
+    try {
+      const result = await chatRequest(`/${id}/hide`, { lastSeen });
+      if (state.chats !== chat || !chatHideDialog.open) return;
+      chat.hideEpoch++;
+      chat.detailRequest = null;
+      if (!result.visible) {
+        chat.list.hiddenThrough = { ...chat.list.hiddenThrough, [id]: result.hiddenThrough };
+        const scope = currentChatDraftScope();
+        applyChatHideCursor(scope, id, result.hiddenThrough);
+        if (scope) void chatImages(scope, id, 'thread', chatRequester()).clear();
+        const previous = chat.list.threads;
+        chat.list.threads = previous.filter(item => item.id !== id);
+        if (chat.selected === id) moveAfterHide(chat, id, previous);
+      }
+      chatHideDialog.close();
+      render();
+      restoreFocus();
+      toast(result.visible ? 'A new message kept this chat in your list.' : 'Chat hidden for you.');
+      await refreshChats();
+    } catch {
+      error.textContent = 'Couldn’t hide this chat';
+      submit.textContent = 'Retry';
+      submit.disabled = false;
+      submit.focus();
+    } finally {
+      pending = false;
+      cancel.disabled = submit.disabled = false;
+    }
+  };
+  chatHideDialog.showModal();
+  cancel.focus();
 }
 
 function showChatHistory() {
@@ -1287,7 +1391,10 @@ function renderChatThread(chat, list, thread) {
   const draft = getChatDraft(key);
   const delivery = chatSends.get(key);
   const pending = draft.operation && delivery === 'sending';
-  return `<header class="chat-heading"><h2 id="chat-detail-heading" tabindex="-1">${escape(thread.chat.title)}</h2>${memberSummary}</header>
+  return `<header class="chat-heading"><h2 id="chat-detail-heading" tabindex="-1">${escape(thread.chat.title)}</h2>${memberSummary}
+      <details class="chat-more" data-thread="${escape(thread.chat.id)}"><summary id="chat-more-summary">More</summary>
+        ${button('Hide for me', 'chat-hide', thread.chat.id)}
+      </details></header>
     ${chat.error ? chatStatus('Chat update failed', chat.error, button('Retry', 'chat-refresh')) : ''}
     ${chat.historyRestore?.pending || chat.newPosts ? `<div class="actions chat-history-notice">
       <span data-chat-status>${chat.historyRestore?.pending ? 'Restoring saved position…'
@@ -2999,6 +3106,7 @@ function selectView(view) {
     state.chats.focusComposer = null;
   }
   if (state.view !== view && dialog.open) dialog.close();
+  if (state.view !== view && chatHideDialog.open) chatHideDialog.close();
   state.view = view;
   if (location.hash !== `#${view}`) history.pushState(null, '', `#${view}`);
   render();
@@ -3064,6 +3172,7 @@ const actions = {
   },
   'chat-edit-revision': index => changeSavedChatRevision(Number(index), true),
   'chat-discard-revision': index => changeSavedChatRevision(Number(index), false),
+  'chat-hide': hideChat,
   'chat-mention': (id) => {
     const chat = state.chats;
     const member = chat.thread?.members.find(person => person.id === id);
