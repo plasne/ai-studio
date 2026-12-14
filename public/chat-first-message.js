@@ -402,7 +402,11 @@ export class FirstMessage {
     this.update();
     const lookup = () => this.request(`${endpoint}?operationId=${draft.operation.operationId}`);
     try {
-      const previous = retry ? await lookup() : null;
+      // An explicit retry can replay the same operation when receipt lookup is unavailable.
+      const previous = retry ? await lookup().catch(error => {
+        if (error.status && error.status < 500 && ![408, 429].includes(error.status)) throw error;
+        return null;
+      }) : null;
       const result = previous?.delivery ? previous : await this.request(endpoint, draft.operation);
       this.finish(draft, result);
     } catch (error) {

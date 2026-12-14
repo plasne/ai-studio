@@ -145,10 +145,23 @@ async function checkShortViewport(page, repo, worker) {
   const reply = lines + '\nExisting thread';
   const countBeforeReply = (await call(threadPath)).posts.length;
   await message.fill(reply);
+  const composerState = () => message.evaluate(node => ({
+    value: node.value, focused: node === document.activeElement,
+    selection: [node.selectionStart, node.selectionEnd, node.selectionDirection], top: node.scrollTop,
+  }));
+  await message.evaluate(node => {
+    node.setSelectionRange(8, 14, 'backward');
+    node.scrollTop = 64;
+  });
+  const beforeRedraw = await composerState();
+  assert.ok(beforeRedraw.top > 0);
+  await call(threadPath, { body: 'Incoming with a scrolled composer' }, jo.token);
+  await timeline.getByText('Incoming with a scrolled composer', { exact: true }).waitFor({ state: 'attached' });
+  assert.deepEqual(await composerState(), beforeRedraw);
   const replyBounds = await clickVisibleSend(page, page.getByRole('button', { name: 'Send', exact: true }), message);
   await timeline.locator('[data-post-id]').getByText(reply, { exact: true }).waitFor({ state: 'attached' });
   const afterReply = await call(threadPath);
-  assert.equal(afterReply.posts.length, countBeforeReply + 1);
+  assert.equal(afterReply.posts.length, countBeforeReply + 2);
   assert.equal(afterReply.posts.filter(post => post.body === reply).length, 1);
   await page.getByRole('button', { name: '‹ Chats' }).click();
 
@@ -238,12 +251,11 @@ async function checkShortViewport(page, repo, worker) {
       let posts = 0;
       let lookups = 0;
       let failedOperation;
-      let committedOperation;
+      let committedPayload;
       await page.route(pattern, async route => {
         if (route.request().method() === 'GET') {
           lookups++;
-          if (lookups === 1) return route.abort();
-          return route.continue();
+          return route.abort();
         }
         const payload = route.request().postDataJSON();
         posts++;
@@ -251,7 +263,11 @@ async function checkShortViewport(page, repo, worker) {
           failedOperation = payload.operationId;
           return route.fulfill({ status: 400, json: { error: 'Fixture rejection.' } });
         }
-        committedOperation = payload.operationId;
+        if (posts === 3) {
+          assert.deepEqual(payload, committedPayload);
+          return route.continue();
+        }
+        committedPayload = payload;
         const response = await route.fetch();
         assert.ok(response.ok());
         return route.abort();
@@ -264,7 +280,7 @@ async function checkShortViewport(page, repo, worker) {
       await page.getByRole('button', { name: 'Retry', exact: true }).dblclick();
       await page.getByText('Delivery unconfirmed.', { exact: false }).waitFor();
       assert.equal(await message.inputValue(), 'One first message');
-      assert.notEqual(failedOperation, committedOperation);
+      assert.notEqual(failedOperation, committedPayload.operationId);
       await page.reload();
       await page.getByRole('button', { name: /Resume draft.*Jo/ }).click();
       await page.getByRole('button', { name: 'Retry delivery' }).click();
@@ -272,8 +288,13 @@ async function checkShortViewport(page, repo, worker) {
       const threadId = await selected.getAttribute('data-value');
       const thread = await call(path + '/' + threadId, undefined, jo.token);
       assert.equal(thread.posts.length, 1);
-      assert.equal(posts, 2);
+      assert.equal((await call(path)).threads.length, 1);
+      assert.equal(posts, 3);
       assert.equal(lookups, 2);
+      assert.equal(await message.inputValue(), '');
+      assert.equal(await page.evaluate(draftId => Object.keys(localStorage).some(key =>
+        key.startsWith('ai-studio-chat-first:') && key.endsWith(':' + draftId)
+      ), committedPayload.draftId), false);
       assert.ok(await message.evaluate(node => node === document.activeElement));
       await page.unroute(pattern);
 

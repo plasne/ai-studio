@@ -79,22 +79,36 @@ async function api(path, body, token = admin) {
       const native = await api(home + '/agents', { name: 'Image assistant', teamIds: [], roleIds: [] });
       const text = await api(home + '/agents', { name: 'Text assistant', teamIds: [], roleIds: [] });
       const runner = await api(home + '/runners', { name: 'Image test relay' });
-      await api('/relay/heartbeat', { profiles: [
-        { id: 'native', harness: 'codex', nativeChatImages: true }, { id: 'text', harness: 'demo' }
-      ], repositories: [] }, runner.token);
-      await api(home + '/agents/' + native.id + '/conversation', { runnerId: runner.id, profileId: 'native' });
-      await api(home + '/agents/' + text.id + '/conversation', { runnerId: runner.id, profileId: 'text' });
       const live = width === 1280 && process.env.STUDIO_TEST_LIVE_CODEX === '1';
+      const model = process.env.STUDIO_TEST_CODEX_MODEL || 'gpt-5.4';
+      const entries = ['codex-text', 'codex-images'].map(accountId => ({ accountId, model, reservePercent: 0 }));
+      const routing = { id: 'native', name: 'Image verification', security: 'restricted', entries };
+      const accounts = [
+        { id: 'codex-text', harness: 'codex', account: 'Text-capable Codex', nativeChatImages: false },
+        { id: 'codex-images', harness: 'codex', account: 'Image-capable Codex', nativeChatImages: true },
+        { id: 'text', harness: 'demo', account: 'Text-only verification' }
+      ];
       if (live) {
         const config = join(repo, 'live-relay.json');
-        await writeFile(config, JSON.stringify({ profiles: [
-          { id: 'native', harness: 'codex', account: 'Image verification', nativeChatImages: true },
-          { id: 'text', harness: 'demo', account: 'Text-only verification' }
-        ] }));
+        await writeFile(config, JSON.stringify({ enableDemoProfile: true, profiles: accounts, routingProfiles: [routing] }));
         const env = { ...process.env, STUDIO_SERVER_URL: origin, STUDIO_LOCAL_PROFILES: config, AI_STUDIO_RELAY_TOKEN: runner.token };
         delete env.DATABASE_URL;
-        relay = spawn('dotnet', [process.env.STUDIO_TEST_ASSEMBLY], { env, cwd: repo, stdio: 'ignore' });
+        relay = spawn('dotnet', [process.env.STUDIO_TEST_ASSEMBLY], { env, cwd: repo, stdio: ['ignore', 'ignore', 'inherit'] });
+        const deadline = Date.now() + 30_000;
+        while (true) {
+          const advertised = (await api(home)).runners.find(candidate => candidate.id === runner.id)?.profiles ?? [];
+          if (advertised.some(profile => profile.id === routing.id && profile.supportsConversation && profile.nativeChatImages)) break;
+          assert.ok(relay.exitCode === null && Date.now() < deadline, 'Live relay did not advertise the image route.');
+          await new Promise(resolve => setTimeout(resolve, 250));
+        }
+      } else {
+        await api('/relay/heartbeat', { profiles: [...accounts, {
+          id: routing.id, harness: 'routing', supportsConversation: true, nativeChatImages: true,
+          choices: entries.map((entry, index) => ({ ...entry, harness: 'codex', account: accounts[index].account }))
+        }], repositories: [] }, runner.token);
       }
+      await api(home + '/agents/' + native.id + '/conversation', { runnerId: runner.id, profileId: routing.id });
+      await api(home + '/agents/' + text.id + '/conversation', { runnerId: runner.id, profileId: 'text' });
 
       const page = await browser.newPage({ viewport: { width, height: 900 } });
       const errors = [];
@@ -141,7 +155,12 @@ async function api(path, body, token = admin) {
       const delivered = (await api(chats + '/' + thread, undefined, person.token)).posts[0].images;
       assert.deepEqual(delivered.map(image => [image.fileName, image.byteCount]), files.map(file => [file.name, file.buffer.length]));
       if (live) {
-        await page.locator('.chat-post').filter({ hasText: /(?:four|4).*red/i }).last().waitFor({ timeout: 90_000 });
+        const answer = page.locator('.chat-post[data-post-id]').filter({ hasText: /(?:four|4).*red/i });
+        await answer.waitFor({ timeout: 90_000 });
+        await page.reload();
+        await page.locator(`button.chat-list-item[data-value="${thread}"]`).click();
+        await answer.waitFor();
+        assert.equal(await answer.count(), 1);
         console.log('PASS: live Codex received four selected 10 MB PNG, JPEG, WebP and PNG files and identified their color.');
       }
       const form = page.locator('#chat-composer');

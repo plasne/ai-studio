@@ -37,7 +37,11 @@ async function provision(company, profile, name) {
   const runner = await waitFor(async () => (await api(companyPath)).runners
     .find(item => item.profiles.some(candidate => candidate.id === profile)),
   `${name}: selected profile not advertised`, 30_000);
-  assert.equal(runner.profiles.find(candidate => candidate.id === profile).chatReplyMode, 'incremental');
+  const route = runner.profiles.find(candidate => candidate.id === profile);
+  assert.equal(route.supportsConversation, true);
+  assert.ok(route.choices.some(choice => runner.profiles.some(
+    account => account.id === choice.accountId && account.chatReplyMode === 'incremental'
+  )), `${name}: route has no incremental account`);
   return provisionOnRunner(company, runner, profile, name);
 }
 
