@@ -40,7 +40,7 @@ async function checkAuthorizationFailure(browser, repo, status, initialSend) {
   try {
     await page.addInitScript(id => localStorage.setItem('ai-studio-company', id), company);
     await page.goto(origin + '/#inbox');
-    await page.getByRole('button', { name: '+ New chat', exact: true }).click();
+    await page.getByRole('button', { name: 'New chat', exact: true }).click();
     await page.getByRole('checkbox', { name: 'Reviewer · Agent' }).check();
     const message = page.getByRole('textbox', { name: 'Message' });
     const body = 'Please review this first message.';
