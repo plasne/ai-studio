@@ -13,7 +13,7 @@ internal sealed class ConversationJobs(NpgsqlDataSource database, IWorkTracker t
         string action, JsonElement body, CancellationToken ct)
     {
         var turn = await OneAsync(conn, tx, """
-            SELECT c.agent_id,a.company_id,COALESCE(j.origin_turn_id,c.id) AS origin_turn_id
+            SELECT c.agent_id,a.company_id,c.chat_thread_id,COALESCE(j.origin_turn_id,c.id) AS origin_turn_id
             FROM conversation_turns c JOIN agents a ON a.id=c.agent_id
             LEFT JOIN conversation_jobs j ON j.id=c.tool_job_id
             WHERE c.id=$1 AND c.lease_token=$2 AND c.status='running' AND c.lease_until>now() AND NOT a.execution_worker
@@ -24,7 +24,13 @@ internal sealed class ConversationJobs(NpgsqlDataSource database, IWorkTracker t
         if (action == "worker_roles")
             return new { roles = await Organization.WorkerRolesAsync(conn, tx, turn.GuidValue("companyId"), turn.GuidValue("agentId"), ct) };
         if (action is "chat_directory" or "chat_list" or "chat_read" or "chat_start" or "chat_send")
-            return await ChatApi.AgentToolAsync(conn, tx, turn.GuidValue("companyId"), turn.GuidValue("agentId"), action, body, ct);
+        {
+            var result = await ChatApi.AgentToolAsync(conn, tx, turn.GuidValue("companyId"), turn.GuidValue("agentId"), action, body, ct);
+            // Unlike queued tools, these synchronous writes have no retry key.
+            if (turn["chatThreadId"] is Guid && (action is "chat_start" or "chat_send"))
+                await ExecuteAsync(conn, tx, "UPDATE conversation_turns SET reply_retry_blocked=true WHERE id=$1", [turnId], ct);
+            return result;
+        }
 
         if (action is "issue_create" or "issue_update" or "start_subagent")
         {
