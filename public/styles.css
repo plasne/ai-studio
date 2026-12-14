@@ -333,3 +333,14 @@ button.org-disclosure:hover {background:var(--paper)}
 @media(max-width:660px) {
   .page-header:has(.actions) {flex-wrap:wrap}
 }
+
+.chat-first-message {padding:16px; display:grid; gap:12px; min-width:0; overflow-wrap:anywhere}
+.chat-first-message .chat-heading {padding:0; border:0}
+.chat-first-message .actions {flex-wrap:wrap}
+.chat-first-fields {display:grid; gap:12px; min-width:0; margin:0; padding:0; border:0}
+.chat-first-legend {font-weight:600; margin-bottom:8px}
+.chat-first-message p {margin:4px 0}
+.chat-first-message .assignment-picker {min-width:0; margin:8px 0}
+.chat-first-message .assignment-options {max-height:12rem; overflow:auto}
+.chat-first-message .chat-first-fields :is(input,textarea,select) {max-width:100%}
+.chat-first-message textarea {resize:vertical}

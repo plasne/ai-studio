@@ -6,9 +6,13 @@ using static AiStudio.Sql;
 
 namespace AiStudio;
 
-internal sealed class ChatApi(NpgsqlDataSource database)
+internal sealed partial class ChatApi(NpgsqlDataSource database)
 {
     private const int PageSize = 40;
+    private const string HasConversationProfile = """
+        EXISTS (SELECT 1 FROM jsonb_array_elements(r.profiles) profile
+            WHERE profile->>'id'=cr.profile_id AND profile->>'harness' IN ('codex','claude','demo'))
+        """;
     private sealed record Identity(string Id, string Name, Guid? Company);
 
     public static bool Matches(string path) => path.StartsWith("/api/chats/", StringComparison.Ordinal);
@@ -25,6 +29,13 @@ internal sealed class ChatApi(NpgsqlDataSource database)
         var company = Id(parts[2], "Company");
         Require(identity.Company is null || identity.Company == company, 404, "Company not found.");
         await Organization.RequireCompanyAsync(conn, company, ct);
+        var firstMessage = parts.Length == 4 && parts[3] == "first-message";
+        if (firstMessage && method == "GET")
+        {
+            var operation = Id(request.Query["operationId"], "Operation");
+            var receipt = await ReadFirstMessageAsync(conn, null, company, identity.Id, operation, ct);
+            return new { delivery = FirstMessageDelivery(receipt) };
+        }
         if (method == "GET")
             return parts.Length == 3 ? await ListAsync(conn, company, identity, ct)
                 : await DetailAsync(conn, company, Id(parts[3], "Chat"), identity, request.Query["before"].ToString(), ct);
@@ -34,7 +45,9 @@ internal sealed class ChatApi(NpgsqlDataSource database)
         {
             await using var tx = await conn.BeginTransactionAsync(ct);
             object result;
-            if (parts.Length == 3)
+            if (firstMessage)
+                result = await SendFirstMessageAsync(conn, tx, company, identity, body, ct);
+            else if (parts.Length == 3)
                 result = await CreateAsync(conn, tx, company, identity, body, ct);
             else if (parts[3] == "people")
             {
@@ -70,9 +83,10 @@ internal sealed class ChatApi(NpgsqlDataSource database)
             SELECT id::text,name FROM activity_people WHERE company_id=$1 AND revoked_at IS NULL
             UNION ALL SELECT 'operator','Operator' ORDER BY name
             """, [company], ct),
-        agents = await ManyAsync(conn, null, """
+        agents = await ManyAsync(conn, null, $"""
             SELECT a.id,a.name,EXISTS (SELECT 1 FROM agent_chat_routes cr
-              JOIN runners r ON r.id=cr.runner_id AND r.revoked_at IS NULL WHERE cr.id=a.id) AS can_reply
+              JOIN runners r ON r.id=cr.runner_id AND r.revoked_at IS NULL
+              WHERE cr.id=a.id AND {HasConversationProfile}) AS can_reply
             FROM agents a WHERE a.company_id=$1 AND NOT a.execution_worker ORDER BY a.name
             """, [company], ct),
         threads = await ManyAsync(conn, null, """
@@ -133,21 +147,9 @@ internal sealed class ChatApi(NpgsqlDataSource database)
             .Select(person => person == "operator" ? person : Id(person, "Person").ToString("D")).Distinct().ToArray();
         var selectedAgents = Members(body, "agents").Select(value => Id(value, "Agent"));
         var agents = (agentParticipant is Guid member ? selectedAgents.Append(member) : selectedAgents).Distinct().ToArray();
-        Require(people.Length + agents.Length >= 2, 400, "Choose at least one other participant.");
-        var peopleIds = people.Where(person => person != "operator").Select(person => Id(person, "Person")).ToArray();
-        Require((await ManyAsync(conn, tx, """
-            SELECT id FROM activity_people WHERE company_id=$1 AND revoked_at IS NULL AND id=ANY($2::uuid[])
-            """, [company, peopleIds], ct)).Count == peopleIds.Length, 400, "Choose active people from this company.");
-        Require((await ManyAsync(conn, tx, """
-            SELECT id FROM agents WHERE company_id=$1 AND NOT execution_worker AND id=ANY($2::uuid[])
-            """, [company, agents], ct)).Count == agents.Length, 400, "Choose agents from this company.");
-        var thread = (await OneAsync(conn, tx, "INSERT INTO chat_threads(company_id,title) VALUES ($1,$2) RETURNING id",
-            [company, body.Property("title").Text("Chat name", 160)], ct))!.GuidValue("id");
-        await ExecuteAsync(conn, tx, """
-            INSERT INTO chat_members(thread_id,kind,participant)
-            SELECT $1,'human',person FROM unnest($2::text[]) person
-            UNION ALL SELECT $1,'agent',agent::text FROM unnest($3::uuid[]) agent
-            """, [thread, people, agents], ct);
+        await ReadParticipantsAsync(conn, tx, company, people, agents, ct);
+        var thread = await InsertThreadAsync(conn, tx, company, people, agents,
+            body.Property("title").Text("Chat name", 160), ct);
         if (agentParticipant is not null)
         {
             var message = body.Property("body").Text("Message", 20000);
@@ -189,6 +191,12 @@ internal sealed class ChatApi(NpgsqlDataSource database)
         var replies = requestMentionReplies
             ? wake.Where(agent => addressed.Contains(agent) || directHumanChat).ToArray()
             : [];
+        await QueueTurnsAsync(conn, tx, thread, post, wake, replies, ct);
+    }
+
+    private static async Task QueueTurnsAsync(NpgsqlConnection conn, NpgsqlTransaction tx, Guid thread, Guid post,
+        Guid[] wake, Guid[] replies, CancellationToken ct, Guid[]? dispatch = null)
+    {
         await ExecuteAsync(conn, tx, """
             UPDATE chat_posts SET wake_agents=$2::uuid[],reply_agents=$3::uuid[] WHERE id=$1
             """, [post, wake, replies], ct);
@@ -196,7 +204,7 @@ internal sealed class ChatApi(NpgsqlDataSource database)
             INSERT INTO conversation_turns(agent_id,runner_id,profile_id,chat_thread_id,chat_post_id,chat_reply_requested)
             SELECT cr.id,cr.runner_id,cr.profile_id,$1,$2,cr.id=ANY($4::uuid[]) FROM agent_chat_routes cr
             JOIN runners r ON r.id=cr.runner_id AND r.revoked_at IS NULL WHERE cr.id=ANY($3::uuid[])
-            """, [thread, post, wake, replies], ct);
+            """, [thread, post, dispatch ?? wake, replies], ct);
     }
 
     private static HashSet<string> MatchNames(List<Dictionary<string, object?>> members, string message)

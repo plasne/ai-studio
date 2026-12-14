@@ -27,6 +27,7 @@ if (chatsOnly) await first.ConfigureChatTrackerAsync();
 await first.StartAsync(testProviderPath: chatsOnly ? first.TestProviderPath : null);
 if (chatsOnly)
 {
+    await FirstMessageScenario.RunAsync(first);
     await ChatScenario.RunAsync(first, verifyBackgroundTools: true);
     return;
 }
@@ -39,6 +40,7 @@ if (activitiesOnly)
 
 var initialMaster = await first.CallAsync("/sync");
 Check(initialMaster.Text("role") == "master", "First node starts as master.");
+await FirstMessageScenario.RunAsync(first);
 await ChatScenario.RunAsync(first);
 var companyId = (await first.CallAsync("/companies", new { name = "Sync verification" })).Id();
 var companyPath = $"/companies/{companyId}";

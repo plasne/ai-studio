@@ -374,6 +374,17 @@ CREATE INDEX IF NOT EXISTS chat_post_history ON chat_posts(thread_id,created_at 
 ALTER TABLE chat_posts ADD COLUMN IF NOT EXISTS wake_agents uuid[] NOT NULL DEFAULT '{}';
 ALTER TABLE chat_posts ADD COLUMN IF NOT EXISTS reply_agents uuid[] NOT NULL DEFAULT '{}';
 
+CREATE TABLE IF NOT EXISTS chat_first_messages (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  company_id uuid NOT NULL REFERENCES companies,
+  actor text NOT NULL,
+  operation_id uuid NOT NULL,
+  fingerprint text NOT NULL,
+  thread_id uuid NOT NULL REFERENCES chat_threads,
+  post_id uuid NOT NULL REFERENCES chat_posts,
+  UNIQUE(company_id,actor,operation_id)
+);
+
 ALTER TABLE conversation_turns ADD COLUMN IF NOT EXISTS chat_thread_id uuid REFERENCES chat_threads;
 ALTER TABLE conversation_turns ADD COLUMN IF NOT EXISTS chat_post_id uuid REFERENCES chat_posts;
 ALTER TABLE conversation_turns ADD COLUMN IF NOT EXISTS chat_reply_requested boolean NOT NULL DEFAULT true;
