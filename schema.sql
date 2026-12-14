@@ -385,6 +385,17 @@ CREATE TABLE IF NOT EXISTS chat_post_receipts (
   UNIQUE(company_id,actor,operation_id)
 );
 
+ALTER TABLE chat_post_receipts ADD COLUMN IF NOT EXISTS first_message boolean NOT NULL DEFAULT false;
+DO $$
+BEGIN
+  IF to_regclass('chat_first_messages') IS NOT NULL THEN
+    INSERT INTO chat_post_receipts(company_id,actor,operation_id,fingerprint,thread_id,post_id,first_message)
+      SELECT company_id,actor,operation_id,fingerprint,thread_id,post_id,true FROM chat_first_messages
+      ON CONFLICT DO NOTHING;
+  END IF;
+END
+$$;
+
 ALTER TABLE conversation_turns ADD COLUMN IF NOT EXISTS chat_thread_id uuid REFERENCES chat_threads;
 ALTER TABLE conversation_turns ADD COLUMN IF NOT EXISTS chat_post_id uuid REFERENCES chat_posts;
 ALTER TABLE conversation_turns ADD COLUMN IF NOT EXISTS chat_reply_requested boolean NOT NULL DEFAULT true;
