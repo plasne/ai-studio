@@ -360,7 +360,9 @@ export class FirstMessage {
     this.update();
     const lookup = () => this.request(`${endpoint}?operationId=${draft.operation.operationId}`);
     try {
-      const previous = retry ? await lookup() : null;
+      const previous = retry ? await lookup().catch(() => null) : null;
+      // A failed lookup leaves delivery unknown. Only a successful lookup can permit a resend.
+      if (retry && !previous) return;
       const result = previous?.delivery ? previous : await this.request(endpoint, draft.operation);
       this.finish(draft, result);
     } catch (error) {
