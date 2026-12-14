@@ -361,6 +361,8 @@ CREATE TABLE IF NOT EXISTS chat_members (
   UNIQUE(thread_id,kind,participant)
 );
 CREATE INDEX IF NOT EXISTS chat_member_lookup ON chat_members(kind,participant,thread_id);
+ALTER TABLE chat_members ADD COLUMN IF NOT EXISTS hidden_through_at timestamptz;
+ALTER TABLE chat_members ADD COLUMN IF NOT EXISTS hidden_through_post uuid;
 CREATE TABLE IF NOT EXISTS chat_posts (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   thread_id uuid NOT NULL REFERENCES chat_threads,

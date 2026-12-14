@@ -3,6 +3,7 @@ const content = $('#content');
 const issueResetStatus = $('#issue-reset-status');
 const dialog = $('#dialog');
 const dialogBody = $('#dialog-body');
+const chatHideDialog = $('#chat-hide-dialog');
 const views = { work: 'Work', activity: 'Activity', approvals: 'Approvals', organization: 'Organization', agents: 'Agents', inbox: 'Chats', chat: 'Chats', runners: 'Runners' };
 const contextScopes = ['scopeAgentId', 'scopeDepartmentId', 'scopeTeamId', 'scopeRoleId'];
 const contextKinds = { memory: 'Memory', wiki: 'Wiki', policy: 'Policy', reference: 'Reference', prompt: 'Prompt' };
@@ -132,6 +133,7 @@ function saveCompany(id) {
     state.activity = activityState();
     state.trackerIssues = null;
     state.chats = chatState();
+    if (chatHideDialog.open) chatHideDialog.close();
   }
   state.companyId = id;
   if (id) localStorage.setItem('ai-studio-company', id);
@@ -245,6 +247,8 @@ function render() {
     const searchValue = search?.value;
     const searchFocused = search && focused === search;
     const chatFocused = focused?.id === 'chat-draft';
+    const chatMoreFocused = focused?.id === 'chat-more-summary';
+    const previousMore = content.querySelector('.chat-more');
     const timeline = content.querySelector('.chat-timeline');
     const distanceFromBottom = timeline ? timeline.scrollHeight - timeline.scrollTop - timeline.clientHeight : 0;
     content.innerHTML = markup;
@@ -253,6 +257,11 @@ function render() {
       const draft = $('#chat-draft');
       draft?.focus({ preventScroll: true });
       draft?.setSelectionRange(focused.selectionStart, focused.selectionEnd);
+    }
+    const more = content.querySelector('.chat-more');
+    if (more && more.dataset.thread === previousMore?.dataset.thread) {
+      more.open = previousMore.open;
+      if (chatMoreFocused) more.querySelector('summary').focus({ preventScroll: true });
     }
     const updatedTimeline = content.querySelector('.chat-timeline');
     if (updatedTimeline) updatedTimeline.scrollTop = Math.max(0, updatedTimeline.scrollHeight - updatedTimeline.clientHeight - distanceFromBottom);
@@ -674,7 +683,8 @@ function messageRows(messages) {
 }
 
 function chatState() {
-  return { list: null, selected: '', thread: null, draft: '', mention: null, asked: new Set(), older: [], cursor: null, error: '', pending: false, sending: false };
+  return { list: null, selected: '', thread: null, draft: '', mention: null, asked: new Set(), older: [], cursor: null, error: '',
+    pending: false, sending: false, hideEpoch: 0, showHistoryAfterHide: false };
 }
 
 async function chatRequest(path = '', body) {
@@ -721,11 +731,22 @@ async function refreshChats() {
   if (chat.pending) return;
   chat.pending = true;
   const selected = chat.selected;
+  const hideEpoch = chat.hideEpoch;
+  let moved = false;
   try {
     const [list, thread] = await Promise.all([chatRequest(), selected ? chatRequest(`/${selected}`) : null]);
-    if (state.chats !== chat) return;
+    if (state.chats !== chat || chat.hideEpoch !== hideEpoch) return;
+    const previousList = chat.list;
     chat.list = list;
-    if (chat.selected === selected && thread) {
+    const current = chat.selected;
+    if (list.hiddenThrough?.[current] && previousList?.hiddenThrough?.[current] !== list.hiddenThrough[current]) {
+      clearChatDraft(chat, current);
+      if (!list.threads.some(item => item.id === current)) {
+        moveAfterHide(chat, current, previousList?.threads ?? []);
+        moved = true;
+      }
+    }
+    if (!moved && chat.selected === selected && thread) {
       if (!chat.thread) chat.cursor = thread.older;
       else {
         const ids = new Set(thread.posts.map(post => post.id));
@@ -735,19 +756,124 @@ async function refreshChats() {
     }
     chat.error = '';
   } catch (error) {
-    if (state.chats === chat && chat.selected === selected) chat.error = error.message;
+    if (state.chats === chat && chat.selected === selected && chat.hideEpoch === hideEpoch) chat.error = error.message;
   } finally {
     chat.pending = false;
-    if (state.chats === chat && ['inbox', 'chat'].includes(state.view)) render();
-    if (state.chats === chat && selected !== chat.selected && ['inbox', 'chat'].includes(state.view)) refreshChats();
+    if (state.chats === chat && ['inbox', 'chat'].includes(state.view)) {
+      render();
+      if (moved && !chatHideDialog.open) focusChatAfterHide(chat);
+      if (selected !== chat.selected || chat.hideEpoch !== hideEpoch) refreshChats();
+    }
   }
+}
+
+function setChatSelection(chat, id) {
+  Object.assign(chat, { selected: id, thread: null, older: [], cursor: null, draft: '', mention: null, asked: new Set(), error: '' });
 }
 
 function selectChat(id) {
   const chat = state.chats;
-  Object.assign(chat, { selected: id, thread: null, older: [], cursor: null, draft: '', mention: null, asked: new Set(), error: '' });
+  chat.showHistoryAfterHide = false;
+  if (chat.selected !== id) setChatSelection(chat, id);
   render();
-  return refreshChats();
+  if (!chat.thread) return refreshChats();
+}
+
+function clearChatDraft(chat, id) {
+  if (chat.selected !== id) return;
+  chat.draft = '';
+  chat.mention = null;
+  chat.asked.clear();
+}
+
+function moveAfterHide(chat, id, previous) {
+  const visible = new Set(chat.list.threads.map(item => item.id));
+  const index = previous.findIndex(item => item.id === id);
+  const next = previous.slice(index + 1).find(item => visible.has(item.id));
+  const prior = index >= 0 && previous.slice(0, index).reverse().find(item => visible.has(item.id));
+  setChatSelection(chat, (next || prior || chat.list.threads[0])?.id ?? '');
+  chat.showHistoryAfterHide = true;
+}
+
+function focusChatAfterHide(chat) {
+  const row = [...content.querySelectorAll('.chat-list-item')].find(item => item.dataset.value === chat.selected);
+  (row ?? content.querySelector('[data-action="chat-new"]'))?.focus();
+}
+
+function hideChat(id) {
+  const chat = state.chats;
+  const thread = chat.thread;
+  if (id !== chat.selected || thread?.chat.id !== id || chat.sending) return;
+
+  const form = $('#chat-hide-form');
+  const cancel = $('#chat-hide-cancel');
+  const submit = $('#chat-hide-submit');
+  const title = $('#chat-hide-title');
+  const error = $('#chat-hide-error');
+  const lastSeen = thread.posts.at(-1)?.id ?? null;
+  let pending = false;
+  title.textContent = `Hide “${thread.chat.title}” for me?`;
+  $('#chat-hide-members').textContent = thread.members.map(member => member.name).join(', ');
+  $('#chat-hide-activity').textContent = `Latest activity · ${time(thread.chat.updatedAt)}`;
+  error.textContent = '';
+  submit.textContent = 'Hide for me';
+  const restoreFocus = () => {
+    if (state.chats !== chat || !['inbox', 'chat'].includes(state.view)) return;
+    if (chat.selected === id) $('#chat-more-summary')?.focus();
+    else if (chat.showHistoryAfterHide) focusChatAfterHide(chat);
+  };
+  cancel.onclick = () => {
+    chatHideDialog.close();
+    restoreFocus();
+  };
+  chatHideDialog.oncancel = event => {
+    event.preventDefault();
+    if (!pending) cancel.click();
+  };
+  chatHideDialog.onkeydown = event => {
+    if (event.key !== 'Tab') return;
+    const from = event.shiftKey ? cancel : submit;
+    if (pending || document.activeElement === from) {
+      event.preventDefault();
+      if (!pending) (event.shiftKey ? submit : cancel).focus();
+    }
+  };
+  form.onsubmit = async event => {
+    event.preventDefault();
+    if (pending || state.chats !== chat) return;
+    pending = true;
+    cancel.disabled = submit.disabled = true;
+    error.textContent = '';
+    submit.textContent = 'Hiding…';
+    title.focus();
+    try {
+      const result = await chatRequest(`/${id}/hide`, { lastSeen });
+      if (state.chats !== chat || !chatHideDialog.open) return;
+      chat.hideEpoch++;
+      chat.list.hiddenThrough = { ...chat.list.hiddenThrough, [id]: result.hiddenThrough };
+      clearChatDraft(chat, id);
+      if (!result.visible) {
+        const previous = chat.list.threads;
+        chat.list.threads = previous.filter(item => item.id !== id);
+        if (chat.selected === id) moveAfterHide(chat, id, previous);
+      }
+      chatHideDialog.close();
+      render();
+      restoreFocus();
+      toast(result.visible ? 'A new message kept this chat in your list.' : 'Chat hidden for you.');
+      await refreshChats();
+    } catch {
+      error.textContent = 'Couldn’t hide this chat';
+      submit.textContent = 'Retry';
+      submit.disabled = false;
+      submit.focus();
+    } finally {
+      pending = false;
+      cancel.disabled = submit.disabled = false;
+    }
+  };
+  chatHideDialog.showModal();
+  cancel.focus();
 }
 
 function renderGuestChats() {
@@ -774,7 +900,11 @@ function renderInbox() {
       <strong>${escape(item.title)}</strong><span>${escape(item.preview || 'New chat')}</span>
     </button></li>`).join('')}</ul>` : empty('No chats yet', list ? 'Start a chat with people and agents.' : '');
   const details = !thread ? empty(chat.selected ? 'Loading chat…' : 'Select a chat', '') : `
-    <div class="chat-heading"><h2>${escape(thread.chat.title)}</h2><p>${thread.members.map(member => escape(member.name)).join(', ')}</p></div>
+    <div class="chat-heading"><h2>${escape(thread.chat.title)}</h2><p>${thread.members.map(member => escape(member.name)).join(', ')}</p>
+      <details class="chat-more" data-thread="${escape(thread.chat.id)}"><summary id="chat-more-summary">More</summary>
+        <button class="button" type="button" data-action="chat-hide" data-value="${escape(thread.chat.id)}"${chat.sending ? ' disabled' : ''}>Hide for me</button>
+        ${chat.sending ? '<p class="subtext">Wait for the current send to finish.</p>' : ''}
+      </details></div>
     <div class="chat-timeline" role="log" aria-label="Chat messages">
     ${chat.cursor ? button('Earlier messages', 'chat-earlier') : ''}
     ${[...new Map([...chat.older, ...thread.posts].map(post => [post.id, post])).values()].map(post => `
@@ -798,7 +928,7 @@ function renderInbox() {
         <button class="button button--primary" type="submit"${chat.sending ? ' disabled' : ''}>Send</button>
       </div>
     </form>`;
-  return header('Chats', '', actions) + banner + `<section class="panel chat-layout"><aside aria-label="Chats">${threads}</aside><div class="chat-detail">${details}</div></section>`;
+  return header('Chats', '', actions) + banner + `<section class="panel chat-layout${chat.showHistoryAfterHide ? ' chat-layout--after-hide' : ''}"><aside aria-label="Chats">${threads}</aside><div class="chat-detail">${details}</div></section>`;
 }
 
 function chatMentionChoices(chat) {
@@ -2442,6 +2572,7 @@ function selectView(view) {
   const leavingReviewer = ['approvals', 'chat'].includes(state.view) && !['approvals', 'chat'].includes(view);
   if ((state.view === 'chat') !== (view === 'chat')) state.chats = chatState();
   if (state.view !== view && dialog.open) dialog.close();
+  if (state.view !== view && chatHideDialog.open) chatHideDialog.close();
   state.view = view;
   if (location.hash !== `#${view}`) history.pushState(null, '', `#${view}`);
   render();
@@ -2464,6 +2595,7 @@ const actions = {
   },
   'chat-add-person': chatPersonForm,
   'chat-select': selectChat,
+  'chat-hide': hideChat,
   'chat-mention': (id) => {
     const chat = state.chats;
     const member = chat.thread?.members.find(person => person.id === id);

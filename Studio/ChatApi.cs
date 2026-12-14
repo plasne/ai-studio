@@ -10,6 +10,14 @@ internal sealed class ChatApi(NpgsqlDataSource database)
 {
     private const int PageSize = 40;
     private sealed record Identity(string Id, string Name, Guid? Company);
+    // Match the history cursor order. A member's own posts never restore their list entry.
+    private const string ListVisibility = """
+        (m.hidden_through_at IS NULL OR EXISTS (
+            SELECT 1 FROM chat_posts v WHERE v.thread_id=t.id
+            AND (v.created_at,v.id)>(m.hidden_through_at,m.hidden_through_post)
+            AND (v.kind,v.author)<>(m.kind,m.participant)
+        ))
+        """;
 
     public static bool Matches(string path) => path.StartsWith("/api/chats/", StringComparison.Ordinal);
 
@@ -21,7 +29,8 @@ internal sealed class ChatApi(NpgsqlDataSource database)
         var identity = await IdentifyAsync(conn, token, isOperator, ct);
         if (parts is ["api", "chats", "session"] && method == "GET")
             return new { identity.Name, companyId = identity.Company };
-        Require(parts.Length is 3 or 4, 404, "Chat route not found.");
+        var hide = parts.Length == 5 && parts[4] == "hide" && method == "POST";
+        Require(parts.Length is 3 or 4 || hide, 404, "Chat route not found.");
         var company = Id(parts[2], "Company");
         Require(identity.Company is null || identity.Company == company, 404, "Company not found.");
         await Organization.RequireCompanyAsync(conn, company, ct);
@@ -36,7 +45,7 @@ internal sealed class ChatApi(NpgsqlDataSource database)
             object result;
             if (parts.Length == 3)
                 result = await CreateAsync(conn, tx, company, identity, body, ct);
-            else if (parts[3] == "people")
+            else if (parts.Length == 4 && parts[3] == "people")
             {
                 Require(isOperator, 403, "Only the operator can add people.");
                 result = await AddPersonAsync(conn, tx, company, body, ct);
@@ -45,7 +54,8 @@ internal sealed class ChatApi(NpgsqlDataSource database)
             {
                 var thread = Id(parts[3], "Chat");
                 await RequireMemberAsync(conn, tx, company, thread, identity, true, ct);
-                result = await SendAsync(conn, tx, thread, identity, body, ct);
+                result = hide ? await HideAsync(conn, tx, thread, identity, body, ct)
+                    : await SendAsync(conn, tx, thread, identity, body, ct);
             }
             await tx.CommitAsync(ct);
             return result;
@@ -61,35 +71,76 @@ internal sealed class ChatApi(NpgsqlDataSource database)
         return new(person.GuidValue("id").ToString("D"), person.TextValue("name")!, person.GuidValue("companyId"));
     }
 
-    private static async Task<object> ListAsync(NpgsqlConnection conn, Guid company, Identity identity, CancellationToken ct) => new
+    private static async Task<object> ListAsync(NpgsqlConnection conn, Guid company, Identity identity, CancellationToken ct)
     {
-        identity.Id,
-        identity.Name,
-        canAddPeople = identity.Company is null,
-        people = await ManyAsync(conn, null, """
-            SELECT id::text,name FROM activity_people WHERE company_id=$1 AND revoked_at IS NULL
-            UNION ALL SELECT 'operator','Operator' ORDER BY name
-            """, [company], ct),
-        agents = await ManyAsync(conn, null, """
-            SELECT a.id,a.name,EXISTS (SELECT 1 FROM agent_chat_routes cr
-              JOIN runners r ON r.id=cr.runner_id AND r.revoked_at IS NULL WHERE cr.id=a.id) AS can_reply
-            FROM agents a WHERE a.company_id=$1 AND NOT a.execution_worker ORDER BY a.name
-            """, [company], ct),
-        threads = await ManyAsync(conn, null, """
-            SELECT t.id,t.title,t.updated_at,left(p.body,140) AS preview FROM chat_threads t
+        var rows = await ManyAsync(conn, null, $$"""
+            SELECT t.id,t.title,t.updated_at,left(p.body,140) AS preview,
+                {{ListVisibility}} AS visible,m.hidden_through_post::text AS hidden_through
+            FROM chat_threads t
             JOIN chat_members m ON m.thread_id=t.id AND m.kind='human' AND m.participant=$2
             LEFT JOIN LATERAL (SELECT body FROM chat_posts WHERE thread_id=t.id ORDER BY created_at DESC,id DESC LIMIT 1) p ON true
             WHERE t.company_id=$1 ORDER BY t.updated_at DESC,t.id
-            """, [company, identity.Id], ct),
-    };
+            """, [company, identity.Id], ct);
+        var threads = new List<Dictionary<string, object?>>();
+        var hiddenThrough = new Dictionary<Guid, string>();
+        foreach (var row in rows)
+        {
+            if (row.Remove("hiddenThrough", out var cursor) && cursor is string value)
+                hiddenThrough[row.GuidValue("id")] = value;
+            if (row.Remove("visible", out var visible) && visible is true) threads.Add(row);
+        }
+        return new
+        {
+            identity.Id,
+            identity.Name,
+            canAddPeople = identity.Company is null,
+            people = await ManyAsync(conn, null, """
+                SELECT id::text,name FROM activity_people WHERE company_id=$1 AND revoked_at IS NULL
+                UNION ALL SELECT 'operator','Operator' ORDER BY name
+                """, [company], ct),
+            agents = await ManyAsync(conn, null, """
+                SELECT a.id,a.name,EXISTS (SELECT 1 FROM agent_chat_routes cr
+                  JOIN runners r ON r.id=cr.runner_id AND r.revoked_at IS NULL WHERE cr.id=a.id) AS can_reply
+                FROM agents a WHERE a.company_id=$1 AND NOT a.execution_worker ORDER BY a.name
+                """, [company], ct),
+            threads,
+            hiddenThrough
+        };
+    }
 
     private static async Task<Dictionary<string, object?>> RequireMemberAsync(NpgsqlConnection conn, NpgsqlTransaction? tx,
         Guid company, Guid thread, Identity identity, bool locked, CancellationToken ct) =>
         await OneAsync(conn, tx, """
-            SELECT t.id,t.title FROM chat_threads t JOIN chat_members m ON m.thread_id=t.id
+            SELECT t.id,t.title,t.updated_at FROM chat_threads t JOIN chat_members m ON m.thread_id=t.id
             WHERE t.company_id=$1 AND t.id=$2 AND m.kind='human' AND m.participant=$3
             """ + (locked ? " FOR UPDATE OF t" : ""), [company, thread, identity.Id], ct)
         ?? throw new ApiError(404, "Chat not found.");
+
+    private static async Task<object> HideAsync(NpgsqlConnection conn, NpgsqlTransaction tx, Guid thread, Identity identity,
+        JsonElement body, CancellationToken ct)
+    {
+        var lastSeen = body.Property("lastSeen").OptionalId("Last message");
+        if (lastSeen is Guid post)
+            Require(await OneAsync(conn, tx, "SELECT id FROM chat_posts WHERE thread_id=$1 AND id=$2",
+                [thread, post], ct) is not null, 400, "That message does not belong to this chat.");
+
+        // A null cursor means the member saw an empty thread. Replaying an older request
+        // leaves any newer hide cursor in place.
+        await ExecuteAsync(conn, tx, """
+            WITH cursor AS (
+                SELECT COALESCE((SELECT created_at FROM chat_posts WHERE thread_id=$1 AND id=$3), '-infinity') AS at,
+                    COALESCE($3::uuid, '00000000-0000-0000-0000-000000000000') AS post
+            )
+            UPDATE chat_members m SET hidden_through_at=c.at,hidden_through_post=c.post FROM cursor c
+            WHERE m.thread_id=$1 AND m.kind='human' AND m.participant=$2
+                AND (m.hidden_through_at IS NULL OR (m.hidden_through_at,m.hidden_through_post)<(c.at,c.post))
+            """, [thread, identity.Id, lastSeen], ct);
+        return (await OneAsync(conn, tx, $$"""
+            SELECT {{ListVisibility}} AS visible,m.hidden_through_post::text AS hidden_through
+            FROM chat_threads t JOIN chat_members m ON m.thread_id=t.id
+            WHERE t.id=$1 AND m.kind='human' AND m.participant=$2
+            """, [thread, identity.Id], ct))!;
+    }
 
     private static async Task<object> DetailAsync(NpgsqlConnection conn, Guid company, Guid thread, Identity identity,
         string before, CancellationToken ct)

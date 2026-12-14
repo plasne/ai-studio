@@ -77,6 +77,10 @@ h3 {font-size:15px; font-weight:680}
 .chat-list-item[aria-pressed=true],.chat-list-item:hover {background:var(--tint)}
 .chat-list-item span {color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .chat-detail {display:flex; flex-direction:column; min-width:0}
+.chat-more summary {width:max-content; cursor:pointer}
+.chat-more > .button {margin-top:6px}
+#chat-hide-form {padding:18px; overflow-wrap:anywhere}
+#chat-hide-error:empty {margin:0}
 .chat-heading,.chat-composer {padding:14px 18px}
 .chat-heading {border-bottom:1px solid var(--line)}
 .chat-heading p {margin:4px 0 0;color:var(--muted)}
@@ -93,6 +97,7 @@ h3 {font-size:15px; font-weight:680}
 .chat-ask legend {font-size:13px;color:var(--muted)}
 .chat-mentions {margin:5px 0 8px}
 @media(max-width:600px) {.chat-layout {grid-template-columns:1fr}.chat-layout aside {max-height:195px;overflow:auto;border-inline-end:0;border-bottom:1px solid var(--line)}}
+@media(max-width:600px) {.chat-layout--after-hide .chat-detail {display:none}}
 .panel-head {min-height:63px; border-bottom:1px solid var(--line); padding:13px 17px; display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap}
 .issue-filters {display:grid; grid-template-columns:minmax(0,1.4fr) minmax(0,1fr) minmax(0,1.4fr); align-items:end; gap:10px; padding:13px 17px; border-bottom:1px solid var(--line)}
 .issue-filters > .button {justify-self:start}
