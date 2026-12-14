@@ -95,6 +95,11 @@ h3 {font-size:15px; font-weight:680}
 @media(max-width:600px) {.chat-layout {grid-template-columns:1fr}.chat-layout aside {max-height:195px;overflow:auto;border-inline-end:0;border-bottom:1px solid var(--line)}}
 .panel-head {min-height:63px; border-bottom:1px solid var(--line); padding:13px 17px; display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap}
 .issue-filters {display:grid; grid-template-columns:minmax(0,1.4fr) minmax(0,1fr) minmax(0,1.4fr); align-items:end; gap:10px; padding:13px 17px; border-bottom:1px solid var(--line)}
+.issue-filters > .button {justify-self:start}
+@media(min-width:661px) {
+  .issue-filters:has(> .button) {grid-template-columns:minmax(0,1.4fr) minmax(0,1fr) minmax(0,1.4fr) auto}
+}
+#issue-reset-status {position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap}
 .issue-selected-labels,.issue-pagination {padding:10px 17px; border-bottom:1px solid var(--line)}
 .issue-pagination {justify-content:center; border-top:1px solid var(--line); border-bottom:0}
 .issue-label {border:1px solid var(--line); cursor:pointer}
