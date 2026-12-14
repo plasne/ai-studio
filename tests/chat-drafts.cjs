@@ -289,7 +289,7 @@ async function main() {
       assert.equal(hidden.visible, false);
       await waitValue(field, '');
       await call(betaPath, { body: 'Restored by another member' }, guest.token);
-      await row('Beta').waitFor();
+      await page.locator(`.chat-list-item[data-value="${b}"]`).waitFor({ state: 'attached' });
     } else {
       const hideCursor = randomUUID();
       await page.route('**/api' + chats, async route => {
