@@ -83,7 +83,19 @@ internal sealed class ChatApi(NpgsqlDataSource database)
             FROM agents a WHERE a.company_id=$1 AND NOT a.execution_worker ORDER BY a.name
             """, [company], ct),
         threads = await ManyAsync(conn, null, """
-            SELECT t.id,t.title,t.updated_at,left(p.body,140) AS preview FROM chat_threads t
+            SELECT t.id,t.title,t.updated_at,left(p.body,140) AS preview,
+                ARRAY(
+                    SELECT CASE WHEN member.participant='operator' THEN 'Operator'
+                        ELSE COALESCE(person.name,agent.name,'Former participant') END
+                    FROM chat_members member
+                    LEFT JOIN activity_people person ON member.kind='human'
+                        AND person.id::text=member.participant AND person.company_id=t.company_id
+                    LEFT JOIN agents agent ON member.kind='agent'
+                        AND agent.id::text=member.participant AND agent.company_id=t.company_id
+                    WHERE member.thread_id=t.id AND (member.kind<>'human' OR member.participant<>$2)
+                    ORDER BY 1,member.kind,member.participant
+                ) AS participants
+            FROM chat_threads t
             JOIN chat_members m ON m.thread_id=t.id AND m.kind='human' AND m.participant=$2
             LEFT JOIN LATERAL (SELECT body FROM chat_posts WHERE thread_id=t.id ORDER BY created_at DESC,id DESC LIMIT 1) p ON true
             WHERE t.company_id=$1 ORDER BY t.updated_at DESC,t.id
