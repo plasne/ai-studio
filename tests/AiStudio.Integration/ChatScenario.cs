@@ -262,6 +262,44 @@ internal static class ChatScenario
             Check(publicChunks.SequenceEqual(["Public answer", " in progress"]) &&
                 (await peer.CallAsync(secondPath)).Records("posts").Last().Text("body") == "Public answer complete.",
                 "Claude stream JSON publishes only public assistant text and uses the final result for the transcript.");
+            var modes = liveRunner.Records("profiles").ToDictionary(item => item.Text("id"), item => item.Text("chatReplyMode"));
+            Check(modes["claude-chat"] == "incremental" && modes["codex-final-only"] == "final_only" &&
+                modes["copilot"] == "unsupported", "Runner heartbeat distinguishes incremental, final-only and unavailable Chat replies.");
+            var legacyRunner = (await peer.CallAsync(companyPath)).Records("runners").Single(item => item.Id() == runnerId);
+            Check(legacyRunner.Records("profiles").All(item => item.Text("chatReplyMode") == "unknown"),
+                "A legacy relay's missing streaming capability is unknown.");
+
+            var finalOnlyReplay = await AskBuiltInAsync("codex-final-only", "Try the final-only transport.");
+            await WaitForReplyStateAsync(finalOnlyReplay, "completed");
+            Check(!(await peer.CallAsync(finalOnlyReplay + "/events")).Records("events").Any(item => item.Text("state") == "responding") &&
+                (await peer.CallAsync(secondPath)).Records("posts").Last().Text("body") == "Final-only Codex answer.",
+                "Restricted Codex exec reaches a canonical reply without claiming a progressive update.");
+
+            var authReplay = await AskBuiltInAsync("claude-denied", "Try early Claude authentication fallback.");
+            await WaitForReplyStateAsync(authReplay, "completed");
+            Check((await peer.CallAsync(authReplay + "/events")).Records("events").Where(item => item.Text("state") == "responding")
+                .Select(item => item.Text("text")).SequenceEqual(publicChunks) &&
+                (await peer.CallAsync(secondPath)).Records("posts").Last().Text("body") == "Public answer complete.",
+                "Early Claude auth failure emits only the configured fallback's public text on the original turn.");
+
+            var outputReplay = await AskBuiltInAsync("claude-denied", "Reject authentication after public output.");
+            var outputFailure = await WaitForReplyStateAsync(outputReplay, "failed");
+            Check(outputFailure.Text("partialText") == "Partial from primary",
+                "Claude preserves its primary partial and suppresses fallback after public output.");
+            var toolReplay = await AskBuiltInAsync("claude-denied", "Reject authentication after tool use.");
+            await WaitForReplyStateAsync(toolReplay, "failed");
+            Check(!(await peer.CallAsync(toolReplay + "/events")).Records("events").Any(item => item.Text("state") == "responding"),
+                "Claude suppresses fallback after tool use even with no public text.");
+
+            async Task<string> AskBuiltInAsync(string profile, string body)
+            {
+                await peer.CallAsync(companyPath + $"/agents/{agents[1]:D}/conversation",
+                    new { runnerId = liveRunner.Id(), profileId = profile });
+                var post = (await peer.CallAsync(secondPath, new { body })).Id();
+                var turn = (await peer.CallAsync(secondPath + "/replies")).Records("replies")
+                    .Single(reply => reply.Id("promptPostId") == post).Id("turnId");
+                return $"{secondPath}/replies/{turn:D}";
+            }
             Console.WriteLine("PASS: isolated streaming, replay, stale publications, cancel, expiry, retry, and built-in relay.");
         }
 

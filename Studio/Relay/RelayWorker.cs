@@ -47,7 +47,7 @@ public static class RelayWorker
             var config = await configFile.LoadAsync(cancellationToken);
             var reply = await connection.PostAsync("/heartbeat", new
             {
-                profiles = config.Profiles.Values.Select(p => new { p.Id, p.Harness, p.Account, p.NativeChatImages }),
+                profiles = config.Profiles.Values.Select(p => new { p.Id, p.Harness, p.Account, p.NativeChatImages, chatReplyMode = ConversationHarness.ReplyMode(p) }),
                 repositories = config.Repositories.Keys,
             }, cancellationToken);
             claimLanes = reply.TryGetProperty("claimLanes", out var lanes) && lanes.ValueKind == JsonValueKind.True;
@@ -217,8 +217,15 @@ public static class RelayWorker
                     conversation.LeaseToken.ToString("D"));
                 Task<JsonElement> DownloadImage(Guid id, int offset, CancellationToken ct) =>
                     connection.PostAsync(route + "/image", new { conversation.LeaseToken, id, offset }, ct);
-                outcome = await ConversationHarness.ExecuteAsync(profile, conversation, tools, DownloadImage,
-                    conversation.StreamReply ? text => Volatile.Write(ref latestAnswer, text) : null, cancellation.Token);
+                Action<string>? answer = conversation.StreamReply ? text => Volatile.Write(ref latestAnswer, text) : null;
+                outcome = await ConversationHarness.ExecuteAsync(profile, conversation, tools, DownloadImage, answer, cancellation.Token);
+                if (outcome.ChatAccountRejected && profile.ChatFallbackProfileId is { } fallback)
+                {
+                    cancellation.Token.ThrowIfCancellationRequested();
+                    Console.WriteLine($"Conversation {conversation.Id:D} switched from {profile.Id} to {fallback} after an early Claude account rejection.");
+                    outcome = await ConversationHarness.ExecuteAsync(config.Profiles[fallback], conversation, tools,
+                        DownloadImage, answer, cancellation.Token);
+                }
             }
             catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
             {

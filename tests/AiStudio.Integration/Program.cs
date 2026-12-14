@@ -947,12 +947,48 @@ internal sealed class Peer : IAsyncDisposable
             """);
         if (!OperatingSystem.IsWindows())
             File.SetUnixFileMode(claude, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        var denied = Path.Combine(TestProviderPath, "claude-denied");
+        await File.WriteAllTextAsync(denied, """
+            #!/bin/sh
+            prompt=$(cat)
+            case "$prompt" in
+              *'"isRequest":true,"body":"Reject authentication after public output.'*)
+                printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Partial from primary"}}}'
+                sleep 1 ;;
+              *'"isRequest":true,"body":"Reject authentication after tool use.'*)
+                printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"tool_use","name":"mcp__ai_studio__chat_list"}}}' ;;
+            esac
+            printf '%s\n' '{"type":"assistant","error":"authentication_failed","is_api_error_message":true,"message":{"content":[{"type":"text","text":"Private authentication diagnostic"}]}}'
+            printf '%s\n' '{"type":"result","is_error":true,"result":"Failed to authenticate. API Error: 401 Invalid bearer token"}'
+            exit 1
+            """);
+        var finalOnly = Path.Combine(TestProviderPath, "codex-final-only");
+        await File.WriteAllTextAsync(finalOnly, """
+            #!/bin/sh
+            cat >/dev/null
+            test "$1" = exec || exit 1
+            while [ "$#" -gt 0 ]; do
+                if [ "$1" = --output-last-message ]; then
+                    printf '%s\n' 'Final-only Codex answer.' > "$2"
+                    exit 0
+                fi
+                shift
+            done
+            exit 1
+            """);
+        if (!OperatingSystem.IsWindows())
+            foreach (var fixture in new[] { denied, finalOnly })
+                File.SetUnixFileMode(fixture, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         await File.WriteAllTextAsync(Path.Combine(_fixtures, "relay.json"), JsonSerializer.Serialize(new
         {
-            profiles = new[]
+            profiles = new object[]
             {
-                new { id = "demo", harness = "demo", account = "Demo", command = (string?)null },
-                new { id = "claude-chat", harness = "claude", account = "Claude fixture", command = (string?)claude }
+                new { id = "demo", harness = "demo", account = "Demo" },
+                new { id = "claude-chat", harness = "claude", account = "Claude fixture", command = claude },
+                new { id = "claude-denied", harness = "claude", account = "Claude denied", command = denied, chatFallbackProfileId = "claude-chat" },
+                new { id = "codex-final-only", harness = "codex", account = "Codex final-only", command = finalOnly,
+                    env = new Dictionary<string, string> { ["CODEX_HOME"] = Path.Combine(_fixtures, "empty-codex-home") } },
+                new { id = "copilot", harness = "copilot", account = "Unsupported Chat transport" }
             }
         }));
     }

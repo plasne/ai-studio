@@ -40,6 +40,13 @@ internal static class ConversationHarness
 
     internal static bool Supports(string? harness) => harness is "codex" or "claude" or "demo";
 
+    internal static string ReplyMode(ProviderProfile profile) => profile.Harness switch
+    {
+        "claude" or "demo" => "incremental",
+        "codex" => CodexConversation.AuthFile(profile) is null ? "final_only" : "incremental",
+        _ => "unsupported"
+    };
+
     public static async Task<HarnessOutcome> ExecuteAsync(ProviderProfile profile, RelayConversation conversation,
         RunToolsConnection tools, Func<Guid, int, CancellationToken, Task<JsonElement>> downloadImage,
         Action<string>? answer, CancellationToken cancellationToken)
@@ -115,7 +122,10 @@ internal static class ConversationHarness
             }
             var replyPath = codex ? Path.Combine(workspace.FullName, "reply.txt") : null;
             var info = CreateStartInfo(profile, workspace.FullName, codex ? "codex" : "claude", tools);
-            AddArguments(info, ConversationArguments(systemPrompt, replyPath, profile.Harness, answer is not null));
+            var stream = !codex && answer is not null ? new ConversationOutput(answer) : null;
+            var toolMarker = stream is not null && profile.ChatFallbackProfileId is not null
+                ? Path.Combine(workspace.FullName, "chat-tool-dispatched") : null;
+            AddArguments(info, ConversationArguments(systemPrompt, replyPath, profile.Harness, stream is not null, toolMarker));
             if (paths.Count > 0)
             {
                 info.ArgumentList.Insert(info.ArgumentList.Count - 1, "--image");
@@ -123,7 +133,6 @@ internal static class ConversationHarness
             }
             var stdout = new StringBuilder();
             var exceeded = false;
-            var stream = answer is null ? null : new ConversationOutput(codex, answer);
             var outcome = await Harness.ExecuteProcessAsync(info, prompt, (text, fromStdout) =>
             {
                 if (!fromStdout) return;
@@ -137,8 +146,12 @@ internal static class ConversationHarness
                 else stdout.Append(text);
             }, cancellationToken);
             if (outcome.Status == "canceled") return outcome;
-            if (outcome.Status != "succeeded") return outcome with { Error = $"{provider} could not complete the conversation turn. Check the configured profile and its login." };
             stream?.Complete();
+            if (stream is { AccountRejected: true })
+                return new HarnessOutcome("failed", Error: "Claude Code rejected the configured account.",
+                    ChatAccountRejected: toolMarker is not null && stream.CanFallback &&
+                        !Directory.EnumerateFileSystemEntries(workspace.FullName, Path.GetFileName(toolMarker)).Any());
+            if (outcome.Status != "succeeded") return outcome with { Error = $"{provider} could not complete the conversation turn. Check the configured profile and its login." };
             if (replyPath is not null)
             {
                 var replyFile = new FileInfo(replyPath);
@@ -146,7 +159,7 @@ internal static class ConversationHarness
                 exceeded = replyFile.Length > MaxOutput;
                 if (!exceeded) return Reply(await File.ReadAllTextAsync(replyPath, cancellationToken), provider);
             }
-            if (stream is not null && !codex) return ReadClaudeResponse(stream.Result);
+            if (stream is not null) return ReadClaudeResponse(stream.Result);
             return exceeded
                 ? new HarnessOutcome("failed", Error: $"{provider}'s conversation response exceeded the output limit.")
                 : ReadClaudeResponse(stdout.ToString());
@@ -200,13 +213,12 @@ internal static class ConversationHarness
         "-c", "web_search=\"disabled\"", "-c", "mcp_servers={}"
     ];
 
-    private static string[] ConversationArguments(string systemPrompt, string? replyPath, string harness, bool stream)
+    private static string[] ConversationArguments(string systemPrompt, string? replyPath, string harness, bool stream, string? toolMarker)
         => replyPath is not null ?
         [
             "exec", "--sandbox", "read-only",
             "--skip-git-repo-check", "--ephemeral", "--ignore-user-config", "--ignore-rules", .. CodexRestrictions,
             "-c", $"developer_instructions={Harness.TomlString(systemPrompt)}",
-            .. stream ? new[] { "--json" } : [],
             "--output-last-message", replyPath,
             .. Harness.McpOptions(harness), .. CodexQueueToolApprovals, "-"
         ]
@@ -215,7 +227,7 @@ internal static class ConversationHarness
             "--print", "--output-format", stream ? "stream-json" : "json",
             .. stream ? new[] { "--verbose", "--include-partial-messages" } : [],
             "--restricted", "--permission-mode", "dontAsk", "--tools", "",
-            .. Harness.McpOptions(harness),
+            .. Harness.McpOptions(harness, toolMarker),
             "--disable-slash-commands", "--no-session-persistence",
             "--settings", """{"disableAllHooks":true,"disableClaudeAiConnectors":true}""",
             "--system-prompt", systemPrompt

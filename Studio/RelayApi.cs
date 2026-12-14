@@ -34,6 +34,11 @@ public sealed class RelayApi(NpgsqlDataSource database, ICompanyContextProvider 
                 harness = profile.Property("harness").Text("Harness", 100),
                 nativeChatImages = profile.Property("harness").Optional() == "codex" &&
                     profile.Property("nativeChatImages").ValueKind == JsonValueKind.True,
+                chatReplyMode = profile.Property("chatReplyMode").Optional() switch
+                {
+                    "incremental" or "final_only" or "unsupported" => profile.Property("chatReplyMode").GetString(),
+                    _ => "unknown",
+                },
                 account = (profile.Property("account").Optional() is null ? profile.Property("id") : profile.Property("account")).Text("Account", 140),
             }).ToArray();
             Require(entries.DistinctBy(profile => profile.id).Count() == entries.Length, 400, "Profile IDs must be unique.");

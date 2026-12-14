@@ -1034,14 +1034,20 @@ async function refreshChatDetail(chat, request) {
     const thread = await request(`/${selected}`);
     if (!current()) return;
     const opening = !chat.thread;
-    if (opening || !chat.thread.posts.length) chat.cursor = thread.older;
-    else await mergeChatUpdates(chat, thread, request, current);
+    let arriving = [];
+    if (opening) chat.cursor = thread.older;
+    else if (!chat.thread.posts.length) {
+      chat.cursor = thread.older;
+      arriving = thread.posts;
+    } else arriving = await mergeChatUpdates(chat, thread, request, current);
     if (!current()) return;
     for (const reply of thread.replySnapshots ?? []) {
       const known = chat.olderReplies.get(reply.turnId);
       if (known && known.sequence <= reply.sequence) chat.olderReplies.set(reply.turnId, reply);
     }
     chat.thread = thread;
+    if (chatIsCurrent(chat) && chat.pane === 'detail' && !chat.firstMessage?.active)
+      announceCompletedChatReplies(arriving, thread.replySnapshots);
     chat.reconnecting = false;
     chat.error = '';
     const scope = currentChatDraftScope();
@@ -1087,7 +1093,7 @@ async function refreshChatDetail(chat, request) {
 
 async function mergeChatUpdates(chat, thread, request, current) {
   const last = chat.thread.posts.at(-1)?.id;
-  if (!last || last === thread.posts.at(-1)?.id) return;
+  if (last === thread.posts.at(-1)?.id) return [];
   // Bridge the gap if more than one page arrived while this tab was away.
   let page = thread;
   const bridge = [];
@@ -1106,6 +1112,17 @@ async function mergeChatUpdates(chat, thread, request, current) {
   const latestIds = new Set(thread.posts.map(post => post.id));
   chat.older = [...new Map([...chat.older, ...chat.thread.posts, ...bridge]
     .filter(post => !latestIds.has(post.id)).map(post => [post.id, post])).values()];
+  return index >= 0 ? arriving.slice(index + 1) : [];
+}
+
+function announceCompletedChatReplies(posts, replies = []) {
+  const completed = new Set(replies.filter(reply => reply.state === 'completed').map(reply => reply.finalPostId));
+  const announcements = posts.filter(post => completed.has(post.id)).map(post => {
+    const line = document.createElement('p');
+    line.textContent = `${post.authorName}: ${post.body}`;
+    return line;
+  });
+  if (announcements.length) $('#chat-reply-announcement').replaceChildren(...announcements);
 }
 
 function selectChat(id, focusComposer = false) {
@@ -1117,6 +1134,7 @@ function selectChat(id, focusComposer = false) {
     Object.assign(chat, { selected: id, thread: null, older: [], cursor: null, mention: null, error: '',
       detailRequest: null, earlierRequest: null, earlierFailed: false, historyRestore: null, positionNotice: '', newPosts: 0, olderReplies: new Map(), reconnecting: false });
     announceChatSend('');
+    $('#chat-reply-announcement').replaceChildren();
   } else if (chat.pane === 'history' && chat.thread && !chat.historyRestore?.pending) {
     restoreChatReadingPosition(chat, id, chatRequester());
   }
@@ -2614,7 +2632,9 @@ function openRunner(id) {
       ? `${badge(runnerOnline(runner) ? 'online' : 'offline')} <span class="muted">Last seen ${escape(time(runner.lastSeen))}</span>`
       : `<span class="muted">${awaitingFirstConnection}</span>`}</div>
     <div class="detail-section"><h3>Harness and account profiles</h3>
-      ${runner.profiles?.length ? `<ul class="list">${runner.profiles.map((profile) => row(profile.id, [profile.harness, profile.account].filter(Boolean).map(escape).join(' · '))).join('')}</ul>` : '<p class="muted">No profiles advertised yet.</p>'}
+      ${runner.profiles?.length ? `<ul class="list">${runner.profiles.map(profile => row(profile.id, [profile.harness, profile.account, ({
+        incremental: 'Incremental Chat replies', final_only: 'Completed Chat replies only', unsupported: 'Chat replies unavailable',
+      })[profile.chatReplyMode]].filter(Boolean).map(escape).join(' · '))).join('')}</ul>` : '<p class="muted">No profiles advertised yet.</p>'}
     </div>
     <div class="detail-section"><h3>Repository aliases</h3><p class="text-block">${escape(runner.repositories?.join(', ') || 'No repository aliases advertised yet.')}</p></div>
     ${runner.builtIn ? (runner.ownerNode === state.sync?.nodeId && canManageLocalAccounts()
