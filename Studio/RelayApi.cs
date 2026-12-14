@@ -34,6 +34,11 @@ internal sealed class RelayApi(NpgsqlDataSource database, ICompanyContextProvide
                 harness = profile.Property("harness").Text("Harness", 100),
                 nativeChatImages = profile.Property("harness").Optional() is "codex" or "routing" &&
                     profile.Property("nativeChatImages").ValueKind == JsonValueKind.True,
+                chatReplyMode = profile.Property("chatReplyMode").Optional() switch
+                {
+                    "incremental" or "final_only" or "unsupported" => profile.Property("chatReplyMode").GetString(),
+                    _ => "unknown",
+                },
                 account = (profile.Property("account").Optional() is null ? profile.Property("id") : profile.Property("account")).Text("Account", 140),
                 sandboxMode = profile.Property("sandboxMode").Optional() is null ? null :
                     profile.Property("sandboxMode").Choice("Sandbox mode", ProviderProfile.WorkspaceSandbox, ProviderProfile.FullAccess),

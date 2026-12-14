@@ -6,6 +6,7 @@ namespace AiStudio.Relay;
 
 internal static class StudioMcp
 {
+    internal const string ChatToolMarkerVariable = "AI_STUDIO_CHAT_TOOL_MARKER";
     private static readonly HttpClient Http = new(new HttpClientHandler { AllowAutoRedirect = false })
         { Timeout = TimeSpan.FromSeconds(8) };
     private static readonly object Text = new { type = "string" };
@@ -186,6 +187,15 @@ internal static class StudioMcp
             return Result("AI Studio tool credentials are unavailable.", true);
         try
         {
+            if (Environment.GetEnvironmentVariable(ChatToolMarkerVariable) is { } marker)
+            {
+                // Record dispatch before the request can have an effect, even if no result reaches the CLI.
+                try { await File.AppendAllTextAsync(marker, "called\n"); }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                {
+                    return Result("AI Studio could not record the tool dispatch.", true);
+                }
+            }
             using var request = new HttpRequestMessage(HttpMethod.Post, $"{url}/{name}");
             request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
             var arguments = parameters.TryGetProperty("arguments", out var payload) ? payload.GetRawText() : "{}";

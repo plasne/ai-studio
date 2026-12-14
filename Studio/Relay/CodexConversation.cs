@@ -11,8 +11,14 @@ internal static class CodexConversation
 
     internal static string? AuthFile(ProviderProfile profile)
     {
-        if (OperatingSystem.IsWindows() || !profile.Environment.TryGetValue("CODEX_HOME", out var home))
-            return null;
+        if (OperatingSystem.IsWindows()) return null;
+        if (!profile.Environment.TryGetValue("CODEX_HOME", out var home) || string.IsNullOrWhiteSpace(home))
+        {
+            if (!profile.Environment.TryGetValue("HOME", out var userHome) || !Path.IsPathFullyQualified(userHome))
+                return null;
+            home = Path.Combine(userHome, ".codex");
+        }
+        if (!Path.IsPathFullyQualified(home)) return null;
         var path = Path.Combine(home, "auth.json");
         return File.Exists(path) ? path : null;
     }

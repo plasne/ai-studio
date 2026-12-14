@@ -63,7 +63,7 @@ public static class RelayWorker
             var reply = await connection.PostAsync("/heartbeat", new
             {
                 profiles = config.Profiles.Values.Select(p => (object)new {
-                    p.Id, p.Harness, p.Account, p.SandboxMode, p.NativeChatImages,
+                    p.Id, p.Harness, p.Account, p.SandboxMode, p.NativeChatImages, chatReplyMode = ConversationHarness.ReplyMode(p),
                     usage = Volatile.Read(ref providerUsage).GetValueOrDefault(p)
                         ?? (p.Harness == "claude" ? ModelRouting.ObservedClaudeUsage(p) : null)
                 })

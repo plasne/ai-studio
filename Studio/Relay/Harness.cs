@@ -5,7 +5,7 @@ using System.Text.Json;
 
 namespace AiStudio.Relay;
 
-internal sealed record HarnessOutcome(string Status, string? Result = null, string? Error = null);
+internal sealed record HarnessOutcome(string Status, string? Result = null, string? Error = null, bool ChatAccountRejected = false);
 internal sealed record RunToolsConnection(string Url, string Token);
 
 internal static class Harness
@@ -221,7 +221,7 @@ internal static class Harness
             output(new string(buffer, 0, read), fromStdout);
     }
 
-    internal static string[] McpOptions(string harness)
+    internal static string[] McpOptions(string harness, string? chatToolMarker = null)
     {
         var executable = Environment.ProcessPath ?? throw new InvalidOperationException("Cannot determine the AI Studio executable.");
         var arguments = Path.GetFileNameWithoutExtension(executable) == "dotnet"
@@ -239,6 +239,7 @@ internal static class Harness
         if (harness == "claude")
         {
             var env = new Dictionary<string, string> { [ToolsUrlVariable] = "${" + ToolsUrlVariable + "}", [ToolsTokenVariable] = "${" + ToolsTokenVariable + "}" };
+            if (chatToolMarker is not null) env[StudioMcp.ChatToolMarkerVariable] = chatToolMarker;
             var config = new { mcpServers = new { ai_studio = new { command = executable, args = arguments, env } } };
             return ["--strict-mcp-config", "--mcp-config", JsonSerializer.Serialize(config), "--allowedTools=mcp__ai_studio"];
         }

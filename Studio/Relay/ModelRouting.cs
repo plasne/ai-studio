@@ -136,8 +136,9 @@ internal static class ModelRouting
             var result = await execute(routed, observation.Append);
             observation.Complete();
             // Replay only a provider rejection received before the model produced output or invoked a tool.
-            if (result.Status == "succeeded" || result.Status == "canceled" || !observation.BlockedBeforeWork) return result;
-            reasons.Add($"{account.Account}: provider limit reached");
+            if (result.Status == "succeeded" || result.Status == "canceled" ||
+                !(result.ChatAccountRejected || observation.BlockedBeforeWork)) return result;
+            reasons.Add($"{account.Account}: {(result.ChatAccountRejected ? "sign-in rejected" : "provider limit reached")}");
             limitedAccounts.Add(account.Id);
         }
         var detail = reasons.Count == 0 ? "No compatible models are configured for this work."

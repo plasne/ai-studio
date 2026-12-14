@@ -34,10 +34,16 @@ async function waitFor(check, label, timeout = 240_000) {
 
 async function provision(company, profile, name) {
   const companyPath = `/companies/${company}`;
-  const chats = `/chats/${company}`;
   const runner = await waitFor(async () => (await api(companyPath)).runners
     .find(item => item.profiles.some(candidate => candidate.id === profile)),
   `${name}: selected profile not advertised`, 30_000);
+  assert.equal(runner.profiles.find(candidate => candidate.id === profile).chatReplyMode, 'incremental');
+  return provisionOnRunner(company, runner, profile, name);
+}
+
+async function provisionOnRunner(company, runner, profile, name) {
+  const companyPath = `/companies/${company}`;
+  const chats = `/chats/${company}`;
   const { id: agent } = await api(companyPath + '/agents', { name, teamIds: [], roleIds: [] });
   await api(`${companyPath}/agents/${agent}/conversation`, { runnerId: runner.id, profileId: profile });
   const title = `${name} live provider ${Date.now()}`;
@@ -160,6 +166,93 @@ async function run(browser, target, company) {
   }
 }
 
+async function verifyAnnouncements(browser, company) {
+  const { id: runner, token: runnerToken } = await api(`/companies/${company}/runners`, { name: 'Announcement fixture' });
+  const relay = (path, body) => api('/relay' + path, body, runnerToken);
+  const profile = 'announcement-fixture';
+  await relay('/heartbeat', { profiles: [{ id: profile, harness: 'demo' }], repositories: [] });
+  for (const width of [1280, 390]) {
+    const target = await provisionOnRunner(company, { id: runner }, profile, `Announcement ${width}`);
+    const context = await browser.newContext({ viewport: { width, height: 900 } });
+    try {
+      const { page, open } = await openChat(context, company, target.title);
+      await context.addInitScript(() => {
+        window.replyAnnouncements = [];
+        new MutationObserver(records => {
+          for (const record of records) {
+            if (record.target.id === 'chat-reply-announcement') {
+              for (const item of record.addedNodes) window.replyAnnouncements.push(item.textContent);
+            }
+          }
+        }).observe(document, { childList: true, subtree: true });
+      });
+      await open();
+      const status = page.locator('#chat-reply-announcement');
+      assert.equal(await status.getAttribute('role'), 'status');
+      assert.equal(await status.locator('xpath=ancestor::*[@aria-live="off"]').count(), 0);
+      const prompt = `Announcement prompt ${width}`;
+      await page.locator('#chat-draft').fill(prompt);
+      await page.getByRole('button', { name: 'Send', exact: true }).click();
+      const turn = await waitFor(async () => (await relay('/claim', {})).conversation, 'No controlled turn');
+      const row = page.locator(`[data-chat-reply="${turn.id}"]`);
+      const publish = (revision, text) => relay(`/conversations/${turn.id}/reply`, { leaseToken: turn.leaseToken, revision, text });
+      await publish(1, 'First partial');
+      await row.getByText('First partial', { exact: true }).waitFor();
+      await publish(2, 'First partial plus growth');
+      await row.getByText('First partial plus growth', { exact: true }).waitFor();
+      await publish(2, 'First partial plus growth');
+      assert.equal(await row.getAttribute('aria-live'), 'off');
+      assert.deepEqual(await page.evaluate(() => window.replyAnnouncements), []);
+      const answer = 'Canonical answer';
+      await relay(`/conversations/${turn.id}/finish`, { leaseToken: turn.leaseToken, status: 'succeeded', result: answer });
+      const post = page.getByRole('region', { name: 'Chat messages' }).getByText(answer, { exact: true });
+      await post.waitFor();
+      const expected = `Announcement ${width}: ${answer}`;
+      assert.deepEqual(await page.evaluate(() => window.replyAnnouncements), [expected]);
+      assert.equal(await post.count(), 1);
+      assert.equal(await row.count(), 0);
+      const back = page.locator('[data-action="chat-back"]');
+      if (await back.isVisible()) await back.click();
+      await page.locator('.chat-list-item[aria-current=true]').click();
+      await post.waitFor();
+      assert.deepEqual(await page.evaluate(() => window.replyAnnouncements), [expected]);
+      await page.reload();
+      await page.getByRole('button', { name: new RegExp(target.title) }).click();
+      await post.waitFor();
+      assert.deepEqual(await page.evaluate(() => window.replyAnnouncements), []);
+      console.log(`${width}px: zero partial announcements, one canonical sender and message announcement, zero history announcements on reload`);
+    } finally {
+      await context.close();
+    }
+  }
+}
+
+async function verifyClaudeFallback(browser, company, profile) {
+  const target = await provision(company, profile, 'Claude fallback');
+  const context = await browser.newContext();
+  try {
+    const { page, open } = await openChat(context, company, target.title);
+    await open();
+    await page.locator('#chat-draft').fill('Use the AI Studio chat_list tool now. Return the exact UUID of the only chat you can access. Use the ID from the tool.');
+    await page.getByRole('button', { name: 'Send', exact: true }).click();
+    const reply = await waitFor(async () => {
+      const detail = await api(target.path);
+      const snapshot = detail.replySnapshots[0];
+      assert.notEqual(snapshot?.state, 'failed');
+      return snapshot?.state === 'completed' && snapshot;
+    }, 'Claude fallback did not complete');
+    const post = page.locator(`[data-chat-post="${reply.finalPostId}"]`);
+    await post.getByText(new RegExp(target.thread)).waitFor();
+    const replay = await api(`${target.path}/replies/${reply.turnId}/events`);
+    assert.equal(reply.attempt, 1);
+    assert.equal((await api(target.path)).posts.filter(post => post.kind === 'agent').length, 1);
+    assert(!replay.events.some(event => /authenticate|bearer|weekly limit/i.test(event.text ?? '')));
+    console.log(`${profile}: turn ${reply.turnId} stayed on attempt 1, returned the scoped chat_list result and added one canonical post without exposing the account rejection`);
+  } finally {
+    await context.close();
+  }
+}
+
 async function verifyOlderRetry(browser, company) {
   const companyPath = `/companies/${company}`;
   const { id: runner, token: runnerToken } = await api(companyPath + '/runners', { name: 'Browser replay fixture' });
@@ -240,6 +333,15 @@ async function verifyOlderRetry(browser, company) {
   await api(`/companies/${company}/context-repository`, { path: checkout });
   const browser = await chromium.launch({ executablePath: process.env.STUDIO_TEST_CHROMIUM });
   try {
+    if (process.argv.includes('--announcements')) {
+      await verifyAnnouncements(browser, company);
+      return;
+    }
+    if (process.argv.includes('--fallback')) {
+      assert.equal(profiles.length, 1, 'Supply the Claude profile with a configured fallback.');
+      await verifyClaudeFallback(browser, company, profiles[0]);
+      return;
+    }
     if (process.argv.includes('--older-retry')) {
       await verifyOlderRetry(browser, company);
       return;

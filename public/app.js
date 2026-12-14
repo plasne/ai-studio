@@ -1052,14 +1052,20 @@ async function refreshChatDetail(chat, request) {
     const thread = await request(`/${selected}`);
     if (!current()) return;
     const opening = !chat.thread;
-    if (opening || !chat.thread.posts.length) chat.cursor = thread.older;
-    else await mergeChatUpdates(chat, thread, request, current);
+    let arriving = [];
+    if (opening) chat.cursor = thread.older;
+    else if (!chat.thread.posts.length) {
+      chat.cursor = thread.older;
+      arriving = thread.posts;
+    } else arriving = await mergeChatUpdates(chat, thread, request, current);
     if (!current()) return;
     for (const reply of thread.replySnapshots ?? []) {
       const known = chat.olderReplies.get(reply.turnId);
       if (known && known.sequence <= reply.sequence) chat.olderReplies.set(reply.turnId, reply);
     }
     chat.thread = thread;
+    if (chatIsCurrent(chat) && chat.pane === 'detail' && !chat.firstMessage?.active)
+      announceCompletedChatReplies(arriving, thread.replySnapshots);
     chat.reconnecting = false;
     chat.error = '';
     const scope = currentChatDraftScope();
@@ -1105,7 +1111,7 @@ async function refreshChatDetail(chat, request) {
 
 async function mergeChatUpdates(chat, thread, request, current) {
   const last = chat.thread.posts.at(-1)?.id;
-  if (!last || last === thread.posts.at(-1)?.id) return;
+  if (last === thread.posts.at(-1)?.id) return [];
   // Bridge the gap if more than one page arrived while this tab was away.
   let page = thread;
   const bridge = [];
@@ -1124,6 +1130,17 @@ async function mergeChatUpdates(chat, thread, request, current) {
   const latestIds = new Set(thread.posts.map(post => post.id));
   chat.older = [...new Map([...chat.older, ...chat.thread.posts, ...bridge]
     .filter(post => !latestIds.has(post.id)).map(post => [post.id, post])).values()];
+  return index >= 0 ? arriving.slice(index + 1) : [];
+}
+
+function announceCompletedChatReplies(posts, replies = []) {
+  const completed = new Set(replies.filter(reply => reply.state === 'completed').map(reply => reply.finalPostId));
+  const announcements = posts.filter(post => completed.has(post.id)).map(post => {
+    const line = document.createElement('p');
+    line.textContent = `${post.authorName}: ${post.body}`;
+    return line;
+  });
+  if (announcements.length) $('#chat-reply-announcement').replaceChildren(...announcements);
 }
 
 function selectChat(id, focusComposer = false) {
@@ -1135,6 +1152,7 @@ function selectChat(id, focusComposer = false) {
     Object.assign(chat, { selected: id, thread: null, older: [], cursor: null, mention: null, error: '',
       detailRequest: null, earlierRequest: null, earlierFailed: false, historyRestore: null, positionNotice: '', newPosts: 0, olderReplies: new Map(), reconnecting: false });
     announceChatSend('');
+    $('#chat-reply-announcement').replaceChildren();
   } else if (chat.pane === 'history' && chat.thread && !chat.historyRestore?.pending) {
     restoreChatReadingPosition(chat, id, chatRequester());
   }
@@ -2863,7 +2881,9 @@ function renderRunner(runner) {
   </li>`).join('');
   const accounts = editable ? localAccountProfiles : (runner.profiles ?? []).filter(p => !isRunnerProfile(p));
   const accountRows = accounts.filter(profile => !isRunnerProfile(profile)).map(profile => `<li class="runner-setting">
-    <div><strong>${escape(profile.account)}</strong><p class="muted">${escape(accountLabels[profile.harness] ?? profile.harness)}</p></div>
+    <div><strong>${escape(profile.account)}</strong><p class="muted">${escape([accountLabels[profile.harness] ?? profile.harness, ({
+      incremental: 'Incremental Chat replies', final_only: 'Completed Chat replies only', unsupported: 'Chat replies unavailable',
+    })[(runner.profiles ?? []).find(account => account.id === profile.id)?.chatReplyMode]].filter(Boolean).join(' · '))}</p></div>
     ${editable ? `<div class="actions">${badge(profile.status)}
       ${button('Rename', 'rename-account', profile.id)}
       ${['managed', 'unavailable'].includes(profile.status) ? '' : button(profile.status === 'signed-in' ? 'Sign in again' : 'Sign in', 'sign-in-account', profile.id)}</div>` : ''}
