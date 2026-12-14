@@ -208,7 +208,10 @@ async function verifyOlderRetry(browser, company) {
     assert.equal(await canonical.count(), 1);
     assert.equal(await completedRow.count(), 0);
 
-    await page.getByRole('button', { name: 'Earlier messages' }).click();
+    const earlier = page.getByRole('button', { name: 'Earlier messages', exact: true });
+    await waitFor(async () => await canceledRow.isVisible() || await earlier.isVisible(),
+      'Older reply history did not restore');
+    if (!await canceledRow.isVisible()) await earlier.click();
     await canceledRow.getByRole('button', { name: 'Retry reply' }).click();
     const canceledRetry = await waitFor(claim, "Older cancellation retry was not queued");
     assert.equal(canceledRetry.id, canceledTurn.id);
