@@ -19,6 +19,112 @@ const call = async (path, body, token, method = body ? 'POST' : 'GET') => {
   return data;
 };
 
+async function addAgent(company, name) {
+  const companyPath = '/companies/' + company;
+  const agent = await call(companyPath + '/agents', { name, teamIds: [], roleIds: [] });
+  const runner = await call(companyPath + '/runners', { name: `Runner for ${agent.id}` });
+  await call('/relay/heartbeat', {
+    profiles: [{ id: 'demo', harness: 'demo', account: 'Demo' }], repositories: [],
+  }, runner.token);
+  await call(companyPath + '/agents/' + agent.id + '/conversation', { runnerId: runner.id, profileId: 'demo' });
+  return { id: agent.id, runner: runner.id, token: runner.token };
+}
+
+async function checkAuthorizationFailure(browser, repo, status, initialSend) {
+  const label = `HTTP ${status} after ${initialSend} initial send`;
+  const { id: company } = await call('/companies', { name: label });
+  await call('/companies/' + company + '/context-repository', { path: repo });
+  const path = '/chats/' + company;
+  const agent = await addAgent(company, 'Reviewer');
+  const page = await browser.newPage();
+  try {
+    await page.addInitScript(id => localStorage.setItem('ai-studio-company', id), company);
+    await page.goto(origin + '/#inbox');
+    await page.getByRole('button', { name: '+ New chat', exact: true }).click();
+    await page.getByRole('checkbox', { name: 'Reviewer · Agent' }).check();
+    const message = page.getByRole('textbox', { name: 'Message' });
+    const body = 'Please review this first message.';
+    await message.fill(body);
+    const posts = [];
+    const lookups = [];
+    let authorized = false;
+    let delivery;
+    const deny = route => route.fulfill({ status, json: { error: 'Fixture authorization rejected.' } });
+    await page.route(firstMessagePattern, async route => {
+      const request = route.request();
+      if (request.method() === 'GET') {
+        lookups.push(new URL(request.url()).searchParams.get('operationId'));
+        return authorized ? route.continue() : deny(route);
+      }
+      posts.push(request.postDataJSON());
+      if (posts.length === 1 && initialSend === 'rejected') return deny(route);
+      if (posts.length === 1 && initialSend === 'uncommitted') return route.abort();
+      const response = await route.fetch();
+      assert.ok(response.ok());
+      ({ delivery } = await response.json());
+      return posts.length === 1 ? route.abort() : route.fulfill({ response });
+    });
+    await message.press('Enter');
+    const claim = async () => (await call('/relay/claim', {}, agent.token)).conversation;
+    if (initialSend === 'rejected') {
+      await page.getByRole('alert').getByText('Message wasn’t sent. Fixture authorization rejected.').waitFor();
+      assert.equal(await message.inputValue(), body);
+      assert.ok(await message.isEditable());
+      assert.equal(lookups.length, 0);
+      assert.equal(posts.length, 1);
+      assert.equal((await call(path)).threads.length, 0);
+      assert.equal(await claim(), null);
+      console.log(`PASS ${label}: editable draft, no receipt lookup, chat, post or agent turn.`);
+      return;
+    }
+
+    const unconfirmed = page.getByText('Delivery unconfirmed. Retry to check for the original message.', { exact: true });
+    const retry = page.getByRole('button', { name: 'Retry delivery', exact: true });
+    await unconfirmed.waitFor();
+    const [original] = posts;
+    const originalDelivery = delivery;
+    assert.deepEqual(lookups, [original.operationId]);
+    assert.equal((await call(path)).threads.length, initialSend === 'committed' ? 1 : 0);
+
+    await retry.click();
+    await page.waitForFunction(() => !document.querySelector('.chat-first-message [type=submit]').disabled);
+    assert.ok(await unconfirmed.isVisible(), `Retry lookup HTTP ${status} must leave delivery unconfirmed`);
+    assert.equal(await message.inputValue(), body);
+    assert.ok(await message.isDisabled());
+    assert.equal(posts.length, 1);
+    assert.deepEqual(lookups, [original.operationId, original.operationId]);
+
+    await page.reload();
+    await page.getByRole('button', { name: /Resume draft.*Reviewer/ }).click();
+    await unconfirmed.waitFor();
+    assert.equal(await message.inputValue(), body);
+    assert.ok(await retry.evaluate(button => button === document.activeElement));
+    authorized = true;
+    await retry.click();
+    const post = page.locator('.chat-post').getByText(body, { exact: true });
+    await post.waitFor();
+    assert.deepEqual(lookups, Array(3).fill(original.operationId));
+    assert.deepEqual(posts, initialSend === 'committed' ? [original] : [original, original]);
+    if (originalDelivery) assert.deepEqual(delivery, originalDelivery);
+    assert.equal(await page.locator('.chat-list-item[aria-current=true]').getAttribute('data-value'), delivery.id);
+    assert.deepEqual((await call(path)).threads.map(thread => thread.id), [delivery.id]);
+    const thread = await call(path + '/' + delivery.id);
+    assert.deepEqual(thread.posts.map(post => [post.id, post.body]), [[delivery.postId, body]]);
+    assert.deepEqual((await call(path + '/first-message?operationId=' + original.operationId)).delivery, delivery);
+    const turn = await claim();
+    assert.equal(turn.agent.id, agent.id);
+    assert.equal(turn.replyRequested, true);
+    await call('/relay/conversations/' + turn.id + '/finish', {
+      leaseToken: turn.leaseToken, status: 'succeeded', result: 'NO_REPLY',
+    }, agent.token);
+    assert.equal(await claim(), null);
+    assert.equal((await call(path + '/' + delivery.id)).posts.length, 1);
+    console.log(`PASS ${label}: retained operation across denial and reload, one chat, one canonical post and one agent turn.`);
+  } finally {
+    await page.close();
+  }
+}
+
 async function clickVisibleSend(page, send, message) {
   assert.ok(await message.evaluate(node => node === document.activeElement && node.scrollHeight > node.clientHeight));
   const target = await send.evaluate(button => {
@@ -201,15 +307,10 @@ async function checkShortViewport(page, repo, worker) {
     git('init', '-q');
     git('add', 'README.md');
     git('-c', 'user.name=Chat Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'Fixture');
-    async function addAgent(company, name) {
-      const companyPath = '/companies/' + company;
-      const agent = await call(companyPath + '/agents', { name, teamIds: [], roleIds: [] });
-      const runner = await call(companyPath + '/runners', { name: `Runner for ${agent.id}` });
-      await call('/relay/heartbeat', {
-        profiles: [{ id: 'demo', harness: 'demo', account: 'Demo' }], repositories: [],
-      }, runner.token);
-      await call(companyPath + '/agents/' + agent.id + '/conversation', { runnerId: runner.id, profileId: 'demo' });
-      return { id: agent.id, runner: runner.id, token: runner.token };
+    for (const status of [401, 403]) {
+      for (const initialSend of ['rejected', 'committed', 'uncommitted']) {
+        await checkAuthorizationFailure(browser, repo, status, initialSend);
+      }
     }
 
     for (const width of [1280, 390]) {

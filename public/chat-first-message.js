@@ -401,16 +401,22 @@ export class FirstMessage {
     this.save();
     this.update();
     const lookup = () => this.request(`${endpoint}?operationId=${draft.operation.operationId}`);
+    let receiptUnavailable = false;
     try {
-      // An explicit retry can replay the same operation when receipt lookup is unavailable.
-      const previous = retry ? await lookup().catch(error => {
-        if (error.status && error.status < 500 && ![408, 429].includes(error.status)) throw error;
-        return null;
-      }) : null;
+      let previous;
+      if (retry) {
+        try {
+          previous = await lookup();
+        } catch (error) {
+          // A denied lookup leaves delivery unconfirmed and keeps the original operation.
+          if (error.status && error.status < 500 && ![408, 429].includes(error.status)) return;
+          receiptUnavailable = true;
+        }
+      }
       const result = previous?.delivery ? previous : await this.request(endpoint, draft.operation);
       this.finish(draft, result);
     } catch (error) {
-      if (error.status >= 400 && error.status < 500 && ![408, 409, 429].includes(error.status)) {
+      if (!receiptUnavailable && error.status >= 400 && error.status < 500 && ![408, 409, 429].includes(error.status)) {
         delete draft.operation;
         delete draft.review;
         draft.error = `Message wasn’t sent. ${error.message}`;
