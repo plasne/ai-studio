@@ -850,9 +850,9 @@ function hideChat(id) {
       const result = await chatRequest(`/${id}/hide`, { lastSeen });
       if (state.chats !== chat || !chatHideDialog.open) return;
       chat.hideEpoch++;
-      chat.list.hiddenThrough = { ...chat.list.hiddenThrough, [id]: result.hiddenThrough };
-      clearChatDraft(chat, id);
       if (!result.visible) {
+        chat.list.hiddenThrough = { ...chat.list.hiddenThrough, [id]: result.hiddenThrough };
+        clearChatDraft(chat, id);
         const previous = chat.list.threads;
         chat.list.threads = previous.filter(item => item.id !== id);
         if (chat.selected === id) moveAfterHide(chat, id, previous);

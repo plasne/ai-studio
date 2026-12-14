@@ -175,9 +175,16 @@ internal static class ChatScenario
             Check(retry.GetProperty("visible").GetBoolean() && await ListedAsync(guestToken) &&
                 (await peer.CallAsync(path, token: guestToken)).Records("posts").Select(post => post.Id()).Contains(first),
                 "A newer post restores the same chat with its history, including on retry with the captured cursor.");
-            await peer.CallAsync(path + "/hide", new { lastSeen = restore }, token: guestToken);
+            var newer = (await peer.CallAsync(path, new { body = "Posted while confirmation was open" }, token: otherToken)).Id();
+            var racedHide = await peer.CallAsync(path + "/hide", new { lastSeen = restore }, token: guestToken);
+            var racedList = await peer.CallAsync(chats, token: guestToken);
+            Check(racedHide.GetProperty("visible").GetBoolean() && racedHide.Id("hiddenThrough") == first &&
+                racedList.GetProperty("hiddenThrough").Id(target.ToString()) == first,
+                "A newer post defeats an attempted hide without advancing the previous draft invalidation cursor.");
+
+            await peer.CallAsync(path + "/hide", new { lastSeen = newer }, token: guestToken);
             var stale = await peer.CallAsync(path + "/hide", new { lastSeen = first }, token: guestToken);
-            Check(!stale.GetProperty("visible").GetBoolean() && stale.Id("hiddenThrough") == restore,
+            Check(!stale.GetProperty("visible").GetBoolean() && stale.Id("hiddenThrough") == newer,
                 "An older retry cannot move a newer hide cursor backwards.");
 
             var empty = (await peer.CallAsync(chats, new { title = "Empty chat", people = new[] { person } })).Id();

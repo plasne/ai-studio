@@ -11,13 +11,15 @@ internal sealed class ChatApi(NpgsqlDataSource database)
     private const int PageSize = 40;
     private sealed record Identity(string Id, string Name, Guid? Company);
     // Match the history cursor order. A member's own posts never restore their list entry.
-    private const string ListVisibility = """
-        (m.hidden_through_at IS NULL OR EXISTS (
-            SELECT 1 FROM chat_posts v WHERE v.thread_id=t.id
-            AND (v.created_at,v.id)>(m.hidden_through_at,m.hidden_through_post)
+    private static string NewActivityAfter(string cursorAt, string cursorPost) => $$"""
+        EXISTS (
+            SELECT 1 FROM chat_posts v WHERE v.thread_id=m.thread_id
+            AND (v.created_at,v.id)>({{cursorAt}},{{cursorPost}})
             AND (v.kind,v.author)<>(m.kind,m.participant)
-        ))
+        )
         """;
+    private static readonly string ListVisibility =
+        $"(m.hidden_through_at IS NULL OR {NewActivityAfter("m.hidden_through_at", "m.hidden_through_post")})";
 
     public static bool Matches(string path) => path.StartsWith("/api/chats/", StringComparison.Ordinal);
 
@@ -125,8 +127,9 @@ internal sealed class ChatApi(NpgsqlDataSource database)
                 [thread, post], ct) is not null, 400, "That message does not belong to this chat.");
 
         // A null cursor means the member saw an empty thread. Replaying an older request
-        // leaves any newer hide cursor in place.
-        await ExecuteAsync(conn, tx, """
+        // leaves any newer hide cursor in place. A hide defeated by a newer post
+        // must not publish a draft invalidation cursor to this member's sessions.
+        await ExecuteAsync(conn, tx, $$"""
             WITH cursor AS (
                 SELECT COALESCE((SELECT created_at FROM chat_posts WHERE thread_id=$1 AND id=$3), '-infinity') AS at,
                     COALESCE($3::uuid, '00000000-0000-0000-0000-000000000000') AS post
@@ -134,6 +137,7 @@ internal sealed class ChatApi(NpgsqlDataSource database)
             UPDATE chat_members m SET hidden_through_at=c.at,hidden_through_post=c.post FROM cursor c
             WHERE m.thread_id=$1 AND m.kind='human' AND m.participant=$2
                 AND (m.hidden_through_at IS NULL OR (m.hidden_through_at,m.hidden_through_post)<(c.at,c.post))
+                AND NOT {{NewActivityAfter("c.at", "c.post")}}
             """, [thread, identity.Id, lastSeen], ct);
         return (await OneAsync(conn, tx, $$"""
             SELECT {{ListVisibility}} AS visible,m.hidden_through_post::text AS hidden_through
