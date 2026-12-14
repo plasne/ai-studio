@@ -8,33 +8,79 @@ internal static class CodexConversation
 {
     private const int MaxRecord = 300_000;
     private const string Failure = "Codex app-server could not complete the conversation. Check the configured CLI and account.";
+    private static readonly Lazy<bool> WindowsCredentialLinks = new(CheckCredentialLinks);
 
-    internal static string? AuthFile(ProviderProfile profile)
+    internal static bool SupportsStreaming(ProviderProfile profile) =>
+        Credential(profile, "CODEX_API_KEY") is not null ||
+        Credential(profile, "CODEX_ACCESS_TOKEN") is not null ||
+        AuthFile(profile) is not null;
+
+    private static string? Credential(ProviderProfile profile, string name) =>
+        profile.Environment.TryGetValue(name, out var value) && !string.IsNullOrWhiteSpace(value) ? value : null;
+
+    private static string? AuthFile(ProviderProfile profile)
     {
-        if (OperatingSystem.IsWindows()) return null;
+        var windows = OperatingSystem.IsWindows();
         if (!profile.Environment.TryGetValue("CODEX_HOME", out var home) || string.IsNullOrWhiteSpace(home))
         {
-            if (!profile.Environment.TryGetValue("HOME", out var userHome) || !Path.IsPathFullyQualified(userHome))
+            if (!profile.Environment.TryGetValue(windows ? "USERPROFILE" : "HOME", out var userHome) ||
+                !Path.IsPathFullyQualified(userHome))
                 return null;
             home = Path.Combine(userHome, ".codex");
         }
         if (!Path.IsPathFullyQualified(home)) return null;
         var path = Path.Combine(home, "auth.json");
-        return File.Exists(path) ? path : null;
+        return File.Exists(path) && (!windows || WindowsCredentialLinks.Value) ? path : null;
     }
 
-    internal static async Task<HarnessOutcome> ExecuteAsync(ProcessStartInfo info, string authFile,
+    private static bool CheckCredentialLinks()
+    {
+        try
+        {
+            var probe = Directory.CreateTempSubdirectory("ai-studio-codex-link-");
+            try
+            {
+                File.CreateSymbolicLink(Path.Combine(probe.FullName, "link"), Path.Combine(probe.FullName, "target"));
+                return true;
+            }
+            finally { probe.Delete(recursive: true); }
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    internal static async Task<HarnessOutcome> ExecuteAsync(ProcessStartInfo info, ProviderProfile profile,
         string instructions, string prompt, IReadOnlyList<string> imagePaths, Action<string> answer, CancellationToken ct)
     {
-        // app-server does not accept exec's ignore-user-config or ignore-rules flags. Use a
-        // private Codex home, with only the file-backed login and its shared locks linked.
-        var home = Directory.CreateDirectory(Path.Combine(info.WorkingDirectory, "codex-home"));
-        File.CreateSymbolicLink(Path.Combine(home.FullName, "auth.json"), authFile);
-        foreach (var name in new[] { "auth.lock", "auth.json.lock" })
-            File.CreateSymbolicLink(Path.Combine(home.FullName, name), Path.Combine(Path.GetDirectoryName(authFile)!, name));
-        info.Environment["CODEX_HOME"] = home.FullName;
-        foreach (var argument in new[] { "--disable", "code_mode", "--disable", "remote_plugin",
-            "--disable", "recommended_plugins" })
+        // app-server lacks the exec flags that ignore user config and rules.
+        var apiKey = Credential(profile, "CODEX_API_KEY");
+        var usesExternalCredentials = apiKey is not null || Credential(profile, "CODEX_ACCESS_TOKEN") is not null;
+        try
+        {
+            var home = Directory.CreateDirectory(Path.Combine(info.WorkingDirectory, "codex-home"));
+            if (!usesExternalCredentials)
+            {
+                if (AuthFile(profile) is not { } authFile) return Failed();
+                File.CreateSymbolicLink(Path.Combine(home.FullName, "auth.json"), authFile);
+                foreach (var name in new[] { "auth.lock", "auth.json.lock" })
+                    File.CreateSymbolicLink(Path.Combine(home.FullName, name), Path.Combine(Path.GetDirectoryName(authFile)!, name));
+            }
+            info.Environment["CODEX_HOME"] = home.FullName;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            return Failed();
+        }
+        if (apiKey is not null)
+        {
+            info.Environment.Remove("CODEX_API_KEY");
+            info.Environment.Remove("CODEX_ACCESS_TOKEN");
+        }
+        var store = usesExternalCredentials ? "ephemeral" : "file";
+        foreach (var argument in new[] { "-c", $"cli_auth_credentials_store=\"{store}\"",
+            "--disable", "code_mode", "--disable", "remote_plugin", "--disable", "recommended_plugins" })
             info.ArgumentList.Add(argument);
 
         ct.ThrowIfCancellationRequested();
@@ -48,6 +94,12 @@ internal static class CodexConversation
             var initialized = await ResponseAsync(1);
             if (initialized.ValueKind == JsonValueKind.Undefined) return Failed();
             await SendAsync(new { method = "initialized", @params = new { } });
+            if (apiKey is not null)
+            {
+                // Unlike exec, app-server does not read CODEX_API_KEY as the account login.
+                await SendAsync(new { id = 4, method = "account/login/start", @params = new { type = "apiKey", apiKey } });
+                if (Text(await ResponseAsync(4), "type") != "apiKey") return Failed();
+            }
             await SendAsync(new
             {
                 id = 2, method = "thread/start", @params = new

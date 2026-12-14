@@ -51,7 +51,7 @@ internal static class ConversationHarness
     internal static string ReplyMode(ProviderProfile profile) => profile.Harness switch
     {
         "claude" or "demo" => "incremental",
-        "codex" => CodexConversation.AuthFile(profile) is null ? "final_only" : "incremental",
+        "codex" => CodexConversation.SupportsStreaming(profile) ? "incremental" : "final_only",
         _ => "unsupported"
     };
 
@@ -119,15 +119,15 @@ internal static class ConversationHarness
                     paths.Add(Path.Combine(workspace.FullName, fileName));
                 }
             }
-            if (codex && answer is not null && CodexConversation.AuthFile(profile) is { } authFile)
+            if (codex && answer is not null && CodexConversation.SupportsStreaming(profile))
             {
                 var server = CreateStartInfo(profile, workspace.FullName, "codex", tools);
                 AddArguments(server, ["app-server", "--listen", "stdio://", "--strict-config",
-                    "-c", "cli_auth_credentials_store=\"file\"", .. CodexRestrictions, .. Harness.McpOptions("codex"),
+                    .. CodexRestrictions, .. Harness.McpOptions("codex"),
                     .. CodexQueueToolApprovals,
                     .. (profile.Model is { } model ? new[] { "-c", $"model={Harness.TomlString(model)}" } : []),
                     .. (profile.ReasoningEffort is { } effort ? new[] { "-c", $"model_reasoning_effort={Harness.TomlString(effort)}" } : [])]);
-                var result = await CodexConversation.ExecuteAsync(server, authFile, systemPrompt, prompt, paths, answer, cancellationToken);
+                var result = await CodexConversation.ExecuteAsync(server, profile, systemPrompt, prompt, paths, answer, cancellationToken);
                 return result.Status == "succeeded" ? Reply(result.Result, provider) : result;
             }
             var replyPath = codex ? Path.Combine(workspace.FullName, "reply.txt") : null;

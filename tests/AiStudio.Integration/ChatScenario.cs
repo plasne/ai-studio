@@ -277,7 +277,8 @@ internal static class ChatScenario
                 (await peer.CallAsync(secondPath)).Records("posts").Last().Text("body") == "Public answer complete.",
                 "Claude stream JSON publishes only public assistant text and uses the final result for the transcript.");
             var modes = liveRunner.Records("profiles").ToDictionary(item => item.Text("id"), item => item.Text("chatReplyMode"));
-            Check(modes["claude-chat"] == "incremental" && modes["codex-final-only"] == "final_only" &&
+            Check(modes["claude-chat"] == "incremental" && modes["codex-key-chat"] == "incremental" &&
+                modes["codex-final-only"] == "final_only" &&
                 modes["copilot"] == "unsupported", "Runner heartbeat distinguishes incremental, final-only and unavailable Chat replies.");
             var legacyRunner = (await peer.CallAsync(companyPath)).Records("runners").Single(item => item.Id() == runnerId);
             Check(legacyRunner.Records("profiles").All(item => item.Text("chatReplyMode") == "unknown"),
@@ -288,6 +289,15 @@ internal static class ChatScenario
             Check(!(await peer.CallAsync(finalOnlyReplay + "/events")).Records("events").Any(item => item.Text("state") == "responding") &&
                 (await peer.CallAsync(secondPath)).Records("posts").Last().Text("body") == "Final-only Codex answer.",
                 "Restricted Codex exec reaches a canonical reply without claiming a progressive update.");
+
+            var keyReplay = await AskBuiltInAsync("fixture-codex-key", "Try Codex Chat with a key and no auth file.");
+            await WaitForReplyStateAsync(keyReplay, "responding");
+            await WaitForReplyStateAsync(keyReplay, "completed");
+            var keyDeltas = (await peer.CallAsync(keyReplay + "/events")).Records("events")
+                .Where(item => item.Text("state") == "responding").Select(item => item.Text("text"));
+            Check(keyDeltas.SequenceEqual(["Public Codex answer", " grows."]) &&
+                (await peer.CallAsync(secondPath)).Records("posts").Count(post => post.Text("body") == "Public Codex answer grows.") == 1,
+                "Restricted Codex app-server logs in with the configured key, replays only public deltas, and stores one canonical reply.");
 
             var postsBeforeFallback = (await peer.CallAsync(secondPath)).Records("posts").Select(post => post.Id()).ToHashSet();
             var authReplay = await AskBuiltInAsync("fixture-claude-fallback", "Try early Claude authentication fallback.");

@@ -1241,8 +1241,39 @@ internal sealed class Peer : IAsyncDisposable
             done
             exit 1
             """);
+        var codexKey = Path.Combine(TestProviderPath, "codex-key-chat");
+        await File.WriteAllTextAsync(codexKey, """
+            #!/bin/sh
+            test "$1" = app-server && test -z "${CODEX_API_KEY+x}" && test ! -e "$CODEX_HOME/auth.json" || exit 1
+            case "$*" in
+              *'approval_policy="never"'*'cli_auth_credentials_store="ephemeral"'*) ;;
+              *) exit 1 ;;
+            esac
+            while IFS= read -r message; do
+              case "$message" in
+                *'"method":"initialize"'*) printf '%s\n' '{"id":1,"result":{}}' ;;
+                *'"method":"account/login/start"'*'"type":"apiKey","apiKey":"fixture-codex-key"'*)
+                  printf '%s\n' '{"id":4,"result":{"type":"apiKey"}}'
+                  logged_in=1 ;;
+                *'"method":"thread/start"'*'"sandbox":"read-only","approvalPolicy":"never"'*)
+                  test "$logged_in" = 1 || exit 1
+                  printf '%s\n' '{"id":2,"result":{"thread":{"id":"thread"},"approvalPolicy":"never","sandbox":{"type":"readOnly","networkAccess":false}}}' ;;
+                *'"method":"turn/start"'*)
+                  printf '%s\n' '{"id":3,"result":{"turn":{"id":"turn"}}}' \
+                    '{"method":"item/started","params":{"threadId":"thread","turnId":"turn","item":{"id":"private","type":"agentMessage","phase":"commentary"}}}' \
+                    '{"method":"item/agentMessage/delta","params":{"threadId":"thread","turnId":"turn","itemId":"private","delta":"Private commentary"}}' \
+                    '{"method":"item/started","params":{"threadId":"thread","turnId":"turn","item":{"id":"public","type":"agentMessage","phase":"final_answer"}}}' \
+                    '{"method":"item/agentMessage/delta","params":{"threadId":"thread","turnId":"turn","itemId":"public","delta":"Public Codex answer"}}'
+                  sleep 1
+                  printf '%s\n' '{"method":"item/agentMessage/delta","params":{"threadId":"thread","turnId":"turn","itemId":"public","delta":" grows."}}'
+                  sleep 1
+                  printf '%s\n' '{"method":"item/completed","params":{"threadId":"thread","turnId":"turn","item":{"id":"public","type":"agentMessage","phase":"final_answer","text":"Public Codex answer grows."}}}' \
+                    '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"completed"}}}' ;;
+              esac
+            done
+            """);
         if (!OperatingSystem.IsWindows())
-            foreach (var fixture in new[] { denied, finalOnly })
+            foreach (var fixture in new[] { denied, finalOnly, codexKey })
                 File.SetUnixFileMode(fixture, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         await File.WriteAllTextAsync(Path.Combine(_fixtures, "relay.json"), JsonSerializer.Serialize(new
         {
@@ -1254,6 +1285,12 @@ internal sealed class Peer : IAsyncDisposable
                 new { id = "claude-denied", harness = "claude", account = "Claude denied", command = denied },
                 new { id = "codex-final-only", harness = "codex", account = "Codex final-only", command = finalOnly,
                     env = new Dictionary<string, string> { ["CODEX_HOME"] = Path.Combine(_fixtures, "empty-codex-home") } },
+                new { id = "codex-key-chat", harness = "codex", account = "Codex key fixture", command = codexKey,
+                    env = new Dictionary<string, string>
+                    {
+                        ["CODEX_HOME"] = Path.Combine(_fixtures, "empty-codex-home"),
+                        ["CODEX_API_KEY"] = "fixture-codex-key"
+                    } },
                 new { id = "copilot", harness = "copilot", account = "Unsupported Chat transport" }
             },
             routingProfiles = new[]
@@ -1262,6 +1299,8 @@ internal sealed class Peer : IAsyncDisposable
                     entries = new[] { new { accountId = "claude-chat", model = "fixture-claude", reservePercent = 0 } } },
                 new { id = "fixture-codex-final", name = "Completed answer fixture", security = "restricted",
                     entries = new[] { new { accountId = "codex-final-only", model = "fixture-codex", reservePercent = 0 } } },
+                new { id = "fixture-codex-key", name = "Codex API key Chat fixture", security = "restricted",
+                    entries = new[] { new { accountId = "codex-key-chat", model = "fixture-codex", reservePercent = 0 } } },
                 new { id = "fixture-claude-fallback", name = "Claude fallback fixture", security = "restricted",
                     entries = new[]
                     {
