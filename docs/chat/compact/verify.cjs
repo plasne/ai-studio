@@ -25,6 +25,7 @@ async function main() {
       const shot = name => page.screenshot({path:path.join(output, `${width}-${name}.png`)});
       const heading = () => page.getByRole('dialog').getByRole('heading').innerText();
       const headerRun = page.locator('#run');
+      const switchEvent = button('Quill: Moved to Studio East · View run R18');
       const checks = [];
       await visit('focus');
       assert.equal(await active(), 'message');
@@ -33,23 +34,37 @@ async function main() {
           const {x,y,width,height} = document.querySelector(selector).getBoundingClientRect();
           return {x,y,width,height};
         };
-        return { header:box('.toolbar'), composer:box('.composer'), transcript:box('.timeline'),
-          attach:box('#attach'), send:box('#send'), documentHeight:document.documentElement.scrollHeight,
+        return { header:box('.toolbar'), composer:box('.composer'), transcript:box('.timeline'), delivery:box('#delivery'),
+          attach:box('#attach'), send:box('#send'), focused:document.activeElement.id, documentHeight:document.documentElement.scrollHeight,
           documentWidth:document.documentElement.scrollWidth };
       });
       assert.equal(dimensions.documentHeight, height);
       assert.equal(dimensions.documentWidth, width);
-      assert.ok(dimensions.transcript.height >= 240);
-      for (const rect of [dimensions.attach, dimensions.send]) {
+      if (width === 390) {
+        assert.ok(dimensions.transcript.height > 241);
+        assert.ok(dimensions.composer.height < 108);
+        assert.ok(dimensions.delivery.y >= dimensions.attach.y && dimensions.delivery.y + dimensions.delivery.height <= dimensions.attach.y + dimensions.attach.height);
+      }
+      for (const [id, rect] of Object.entries({delivery:dimensions.delivery, attach:dimensions.attach, send:dimensions.send})) {
         assert.ok(rect.width >= 44 && rect.height >= 44);
-        assert.ok(rect.x >= 0 && rect.x + rect.width <= width && rect.y + rect.height <= height);
+        assert.ok(rect.x >= 0 && rect.y >= 0 && rect.x + rect.width <= width && rect.y + rect.height <= height);
+        assert.equal(await page.evaluate(({id,x,y}) => document.elementFromPoint(x,y)?.closest('button')?.id,
+          {id, x:rect.x + rect.width / 2, y:rect.y + rect.height / 2}), id);
       }
       await shot('idle');
-      checks.push('Focused idle layout, reachable 44px attach/send, no document overflow');
+      await page.keyboard.press('Tab');
+      assert.equal(await active(), 'send');
+      await page.keyboard.press('Shift+Tab');
+      await page.keyboard.press('Shift+Tab');
+      assert.equal(await active(), 'attach');
+      const [chooser] = await Promise.all([page.waitForEvent('filechooser'), button('Attach images').click()]);
+      assert.equal(chooser.isMultiple(), true);
+      checks.push('Focused idle layout, compact transcript gain, 44px touch targets hit-test, keyboard reaches Send/Attach, Attach opens file chooser, no document overflow');
       assert.equal(await page.locator('.post').count(), 3);
       assert.equal(await page.getByText('No reply', {exact:true}).count(), 0);
       assert.equal(await page.getByText('Routine worker output').count(), 0);
-      assert.equal(await page.getByText(/Execution environment changed/).count(), 1);
+      assert.equal(await page.locator('.event').count(), 1);
+      assert.equal(await switchEvent.count(), 1);
       assert.match(await headerRun.innerText(), /Quill\s+Run R18/);
       assert.equal(await headerRun.getAttribute('aria-label'), 'Run summary: Quill · Run R18');
       assert.match(await button('Run R17').locator('xpath=ancestor::article').innerText(), /^Atlas/);
@@ -134,18 +149,23 @@ async function main() {
       assert.equal(await page.locator('.post.mine').count(), 1);
       checks.push('Pre-confirmation disclosure, disabled existing add, simulated add, keyboard selection/removal and focus return; independent new-chat send; named pending run');
 
-      await visit('case=switch');
-      assert.equal(await page.getByText(/Execution environment changed/).count(), 0);
-      await button('Run summary: Quill · Run R16').click();
-      assert.equal(await heading(), 'Quill · Run R16');
-      await button('Simulate next execution').click();
-      assert.match(await headerRun.innerText(), /Quill\s+Run R18/);
-      await button('↳ Execution environment changed · View run R18').click();
-      assert.equal(await heading(), 'Quill · Run R18');
-      assert.match(await page.locator('dialog').innerText(), /Studio East/);
-      await button('Done').click();
-      assert.equal(await page.getByText(/View run R18/).count(), 1);
-      checks.push('Simulated observed environment switch adds one event and opens its run receipt');
+      for (const variant of ['switch','switch-unknown']) {
+        await visit(`case=${variant}`);
+        assert.equal(await page.locator('.event').count(), 0);
+        await button('Run summary: Quill · Run R16').click();
+        assert.equal(await heading(), 'Quill · Run R16');
+        await button('Simulate next execution').click();
+        assert.match(await headerRun.innerText(), /Quill\s+Run R18/);
+        assert.equal(await page.locator('.event').count(), 1);
+        await switchEvent.click();
+        assert.equal(await heading(), 'Quill · Run R18');
+        assert.match(await page.locator('dialog').innerText(), variant === 'switch' ?
+          /Studio East[\s\S]*Claude Code[\s\S]*Claude Sonnet 4.6/ :
+          /Studio East[\s\S]*Harness\s+Unavailable — not reported[\s\S]*Model\s+Unavailable — not reported/);
+        if (variant === 'switch-unknown') await shot('unknown-run');
+        await button('Done').click();
+      }
+      checks.push('Verified runner-move copy names Quill once, skips pending/cross-agent replay, opens its run receipt and makes no claim about unavailable fields');
 
       await visit('case=action');
       await button('Action required: review request').click();
@@ -170,7 +190,7 @@ async function main() {
       await openHide();
       await button('Hide for me').click();
       assert.match(await page.locator('#hide-error').innerText(), /draft is still here/);
-      if (width === 1280) await shot('hide-failure');
+      await shot('hide-failure');
       await button('Retry hide').click();
       await page.waitForFunction(() => document.activeElement.id === 'thread-signs');
       assert.equal(await page.locator('#thread-field').count(), 0);

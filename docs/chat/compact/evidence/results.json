@@ -25,6 +25,12 @@
           "width": 1016,
           "height": 591
         },
+        "delivery": {
+          "x": 448,
+          "y": 696,
+          "width": 134.265625,
+          "height": 44
+        },
         "attach": {
           "x": 448,
           "y": 744,
@@ -37,14 +43,15 @@
           "width": 44,
           "height": 44
         },
+        "focused": "message",
         "documentHeight": 800,
         "documentWidth": 1280
       },
       "checks": [
-        "Focused idle layout, reachable 44px attach/send, no document overflow",
+        "Focused idle layout, compact transcript gain, 44px touch targets hit-test, keyboard reaches Send/Attach, Attach opens file chooser, no document overflow",
         "Quiet transcript; two agents with Atlas R17 receipt independent of Quill R18 header; actual and unavailable fields",
         "Pre-confirmation disclosure, disabled existing add, simulated add, keyboard selection/removal and focus return; independent new-chat send; named pending run",
-        "Simulated observed environment switch adds one event and opens its run receipt",
+        "Verified runner-move copy names Quill once, skips pending/cross-agent replay, opens its run receipt and makes no claim about unavailable fields",
         "Action-required disclosure and separate authorized diagnostics preview",
         "Personal hide Escape/focus, failure and retry, successor and last-chat empty state, newer-message draft protection",
         "Draft text/image restore, Shift+Enter and synthetic IME guard, send rejection/retry, reply stop/partial/retry without repost or rebinding older receipt"
@@ -64,18 +71,24 @@
         },
         "composer": {
           "x": 0,
-          "y": 322,
+          "y": 366,
           "width": 390,
-          "height": 108
+          "height": 64
         },
         "transcript": {
           "x": 0,
           "y": 80,
           "width": 390,
-          "height": 241
+          "height": 285
+        },
+        "delivery": {
+          "x": 8,
+          "y": 374,
+          "width": 44,
+          "height": 44
         },
         "attach": {
-          "x": 12,
+          "x": 60,
           "y": 374,
           "width": 44,
           "height": 44
@@ -86,14 +99,15 @@
           "width": 44,
           "height": 44
         },
+        "focused": "message",
         "documentHeight": 430,
         "documentWidth": 390
       },
       "checks": [
-        "Focused idle layout, reachable 44px attach/send, no document overflow",
+        "Focused idle layout, compact transcript gain, 44px touch targets hit-test, keyboard reaches Send/Attach, Attach opens file chooser, no document overflow",
         "Quiet transcript; two agents with Atlas R17 receipt independent of Quill R18 header; actual and unavailable fields",
         "Pre-confirmation disclosure, disabled existing add, simulated add, keyboard selection/removal and focus return; independent new-chat send; named pending run",
-        "Simulated observed environment switch adds one event and opens its run receipt",
+        "Verified runner-move copy names Quill once, skips pending/cross-agent replay, opens its run receipt and makes no claim about unavailable fields",
         "Action-required disclosure and separate authorized diagnostics preview",
         "Personal hide Escape/focus, failure and retry, successor and last-chat empty state, newer-message draft protection",
         "Draft text/image restore, Shift+Enter and synthetic IME guard, send rejection/retry, reply stop/partial/retry without repost or rebinding older receipt"
