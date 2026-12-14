@@ -5,6 +5,7 @@ import { FirstMessage, isChatView } from './chat-first-message.js';
 const $ = (selector) => document.querySelector(selector);
 const content = $('#content');
 const issueResetStatus = $('#issue-reset-status');
+const activityResetStatus = $('#activity-reset-status');
 const dialog = $('#dialog');
 const dialogBody = $('#dialog-body');
 const chatHideDialog = $('#chat-hide-dialog');
@@ -22,7 +23,7 @@ const labels = {
   worker: 'Worker subagent', pending: 'Pending sync', applied: 'Applied', rejected: 'Sync rejected',
 };
 const state = {
-  companies: [], snapshot: null, companyId: localStorage.getItem('ai-studio-company'),
+  companies: [], snapshot: null, companyId: readBrowserPreference('ai-studio-company'),
   token: sessionStorage.getItem('ai-studio-token') || '',
   view: viewForHash(),
   online: null, sync: null, authRequired: false, error: '', detail: null, trackerIssues: null,
@@ -131,6 +132,19 @@ function viewForHash() {
   return view === 'context' ? 'organization' : Object.hasOwn(views, view) ? view : 'work';
 }
 
+function readBrowserPreference(key) {
+  try { return localStorage.getItem(key); } catch { return null; }
+}
+
+function writeBrowserPreference(key, value) {
+  try {
+    if (value) localStorage.setItem(key, value);
+    else localStorage.removeItem(key);
+  } catch {
+    // The current selection still works when browser storage is unavailable.
+  }
+}
+
 function saveCompany(id) {
   if (id !== state.companyId) {
     saveChatReadingPosition($('.chat-timeline'));
@@ -144,8 +158,7 @@ function saveCompany(id) {
     if (chatHideDialog.open) chatHideDialog.close();
   }
   state.companyId = id;
-  if (id) localStorage.setItem('ai-studio-company', id);
-  else localStorage.removeItem('ai-studio-company');
+  writeBrowserPreference('ai-studio-company', id);
 }
 
 async function refresh() {
@@ -252,6 +265,7 @@ function render() {
       ? { action: focused.dataset.action, value: focused.dataset.value }
       : null;
     const issueFilter = state.view === 'work' && focused?.matches('#issue-filters select') ? focused.name : null;
+    const activityFilterFocused = focused?.id === 'activity-status-filter';
     if (state.authRequired && content.contains(focused) && focused?.matches('input')) return;
     const search = content.querySelector('#context-search [name=q]');
     const searchValue = search?.value;
@@ -284,6 +298,7 @@ function render() {
     if (firstMessageContent?.isConnected) firstMessageContent.scrollTop = firstMessageScroll;
     if (firstMessageFocused && focused.isConnected) focused.focus({ preventScroll: true });
     if (issueResetStatus.textContent && !content.querySelector('#issue-filters')) issueResetStatus.textContent = '';
+    if (activityResetStatus.textContent && !$('#activity-status-filter')) activityResetStatus.textContent = '';
     if (chatFocused) {
       const draft = $('#chat-draft');
       draft?.focus({ preventScroll: true });
@@ -334,6 +349,7 @@ function render() {
         candidate.dataset.action === action.action && candidate.dataset.value === action.value)?.focus({ preventScroll: true });
     }
     if (issueFilter) content.querySelector(`#issue-filters select[name="${issueFilter}"]`)?.focus({ preventScroll: true });
+    if (activityFilterFocused) $('#activity-status-filter')?.focus({ preventScroll: true });
   }
   if (state.view === 'organization') renderOrganizationTree();
   if (state.chats.focusHeading) {
@@ -2910,9 +2926,30 @@ function renderRunner(runner) {
 }
 
 const activityTabs = { activities: 'Activities', workflows: 'Workflows', watchers: 'Watchers', people: 'People' };
+// Raw Activities status values from the activities constraint in schema.sql.
+const activityStatuses = new Set(['pending', 'awaiting_approval', 'ready', 'running', 'succeeded', 'failed', 'canceled', 'rejected']);
 
 function activityState() {
-  return { tab: 'activities', data: null, pending: false, error: '', filter: '' };
+  return { tab: 'activities', data: null, pending: false, error: '', filter: null };
+}
+
+function activityFilterKey() {
+  // The operator API has one logical operator per browser origin.
+  return `ai-studio-activity-status:operator:${state.companyId}`;
+}
+
+function setActivityFilter(value) {
+  state.activity.filter = value;
+  writeBrowserPreference(activityFilterKey(), value);
+  activityResetStatus.textContent = '';
+  render();
+}
+
+function clearActivityFilter() {
+  const count = state.activity.data.activities.length;
+  setActivityFilter('');
+  $('#activity-status-filter')?.focus();
+  activityResetStatus.textContent = count === 1 ? '1 activity shown' : `${count} activities shown`;
 }
 
 function activityUrl(section, suffix = '') {
@@ -2975,6 +3012,10 @@ function activityTeams(value = '') {
 async function refreshActivity() {
   if (state.view !== 'activity' || !state.snapshot || state.activity.pending) return;
   const selected = state.activity;
+  if (selected.filter === null) {
+    const saved = readBrowserPreference(activityFilterKey());
+    selected.filter = activityStatuses.has(saved) ? saved : '';
+  }
   selected.pending = true;
   try {
     const [activities, workflows, watchers, people, alerts] = await Promise.all(
@@ -3009,17 +3050,22 @@ function renderActivity() {
 }
 
 function renderActivityList({ activities }) {
-  const statuses = [...new Set(activities.map(({ status, kind }) => activityStatusKey(status, kind)))];
-  const filter = `<label class="activity-filter"><span class="muted">Status</span>
-    <select id="activity-status-filter">${option('', 'All statuses', state.activity.filter)}
-      ${statuses.map((status) => option(status, activityStatus(status), state.activity.filter)).join('')}</select></label>`;
-  const records = activities.filter(({ status, kind }) => !state.activity.filter || activityStatusKey(status, kind) === state.activity.filter);
+  const { filter } = state.activity;
+  const statuses = [...new Set(activities.map(({ status }) => status))];
+  if (filter && !statuses.includes(filter)) statuses.push(filter);
+  const controls = `<div class="activity-filter-controls">
+    <label class="activity-filter"><span class="muted">Status</span>
+      <select id="activity-status-filter">${option('', 'All statuses', filter)}
+        ${statuses.map((status) => option(status, activityStatus(status), filter)).join('')}</select></label>
+    ${filter ? button('Clear status filter', 'clear-activity-filter') : ''}
+  </div>`;
+  const records = activities.filter((activity) => !filter || activity.status === filter);
   const list = records.length ? `<ul class="list activity-list">${records.map((activity) => row(activity.title,
     `${escape(activityKindName(activity.kind))} · ${escape(activityTeamName(activity.teamId))} · ${escape(time(activity.finishedAt || activity.startedAt || activity.createdAt))}`,
     `<div class="actions">${activityBadge(activity.status, activity.kind)}${activitySource(activity)}</div>`, 'open-activity', activity.id,
   )).join('')}</ul>` : empty(activities.length ? 'No activities with this status' : 'No activities recorded yet',
     activities.length ? '' : 'Record a release, build, review, incident, or another outcome.', '', '◷');
-  return panel('Activity log', list, filter);
+  return panel('Activity log', list, controls);
 }
 
 function renderActivityWorkflows({ workflows }) {
@@ -3587,6 +3633,7 @@ const actions = {
     }
   },
   'refresh-activity': refreshActivity,
+  'clear-activity-filter': clearActivityFilter,
   'activity-tab': (tab) => { if (Object.hasOwn(activityTabs, tab)) { state.activity.tab = tab; render(); } },
   'new-activity': newActivityForm,
   'open-activity': openActivity,
@@ -3795,8 +3842,7 @@ document.addEventListener('change', (event) => {
     return;
   }
   if (event.target.id === 'activity-status-filter') {
-    state.activity.filter = event.target.value;
-    render();
+    setActivityFilter(event.target.value);
     return;
   }
   if (event.target.id !== 'company-select') return;

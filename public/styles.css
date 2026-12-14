@@ -173,7 +173,7 @@ h3 {font-size:15px; font-weight:680}
 @media(min-width:661px) {
   .issue-filters:has(> .button) {grid-template-columns:minmax(0,1.4fr) minmax(0,1fr) minmax(0,1.4fr) auto}
 }
-#issue-reset-status,#chat-announcement,#chat-reply-announcement,#chat-discovery-status {position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap}
+#issue-reset-status,#activity-reset-status,#chat-announcement,#chat-reply-announcement,#chat-discovery-status {position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap}
 .issue-selected-labels,.issue-pagination {padding:10px 17px; border-bottom:1px solid var(--line)}
 .issue-pagination {justify-content:center; border-top:1px solid var(--line); border-bottom:0}
 .issue-label {border:1px solid var(--line); cursor:pointer}
@@ -398,6 +398,7 @@ button.org-disclosure:hover {background:var(--paper)}
   .sidebar nav button {font-size:11px}
 }
 .activity-filter {display:flex; gap:8px; align-items:center}
+.activity-filter-controls {display:flex; flex-wrap:wrap; align-items:center; gap:8px; min-width:0}
 .activity-filter select {width:auto; max-width:100%}
 .workflow-steps {list-style:decimal; margin:6px 0 0; padding-left:23px}
 .workflow-steps li {margin:0 0 6px; padding-left:3px}
