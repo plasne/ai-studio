@@ -1,0 +1,103 @@
+{
+  "chromium": "145.0.7632.6",
+  "results": [
+    {
+      "viewport": {
+        "width": 1280,
+        "height": 800
+      },
+      "dimensions": {
+        "header": {
+          "x": 264,
+          "y": 40,
+          "width": 1016,
+          "height": 56
+        },
+        "composer": {
+          "x": 432,
+          "y": 688,
+          "width": 680,
+          "height": 112
+        },
+        "transcript": {
+          "x": 264,
+          "y": 96,
+          "width": 1016,
+          "height": 591
+        },
+        "attach": {
+          "x": 448,
+          "y": 744,
+          "width": 44,
+          "height": 44
+        },
+        "send": {
+          "x": 1052,
+          "y": 744,
+          "width": 44,
+          "height": 44
+        },
+        "documentHeight": 800,
+        "documentWidth": 1280
+      },
+      "checks": [
+        "Focused idle layout, reachable 44px attach/send, no document overflow",
+        "Quiet transcript, environment dedupe, historical reply binding, actual and unavailable fields",
+        "Existing and new picker: keyboard filter/select/remove, focus return, participant list, create on send; pending run",
+        "Simulated observed environment switch adds one event and opens its run receipt",
+        "Action-required disclosure and separate authorized diagnostics preview",
+        "Personal hide Escape/focus, failure and retry, successor and last-chat empty state, newer-message draft protection",
+        "Draft text and image restore on reload, Shift+Enter and synthetic IME guard, send rejection/retry once, reply stop/partial/retry without repost"
+      ]
+    },
+    {
+      "viewport": {
+        "width": 390,
+        "height": 430
+      },
+      "dimensions": {
+        "header": {
+          "x": 0,
+          "y": 32,
+          "width": 390,
+          "height": 48
+        },
+        "composer": {
+          "x": 0,
+          "y": 322,
+          "width": 390,
+          "height": 108
+        },
+        "transcript": {
+          "x": 0,
+          "y": 80,
+          "width": 390,
+          "height": 241
+        },
+        "attach": {
+          "x": 12,
+          "y": 374,
+          "width": 44,
+          "height": 44
+        },
+        "send": {
+          "x": 334,
+          "y": 374,
+          "width": 44,
+          "height": 44
+        },
+        "documentHeight": 430,
+        "documentWidth": 390
+      },
+      "checks": [
+        "Focused idle layout, reachable 44px attach/send, no document overflow",
+        "Quiet transcript, environment dedupe, historical reply binding, actual and unavailable fields",
+        "Existing and new picker: keyboard filter/select/remove, focus return, participant list, create on send; pending run",
+        "Simulated observed environment switch adds one event and opens its run receipt",
+        "Action-required disclosure and separate authorized diagnostics preview",
+        "Personal hide Escape/focus, failure and retry, successor and last-chat empty state, newer-message draft protection",
+        "Draft text and image restore on reload, Shift+Enter and synthetic IME guard, send rejection/retry once, reply stop/partial/retry without repost"
+      ]
+    }
+  ]
+}
