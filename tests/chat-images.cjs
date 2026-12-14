@@ -147,7 +147,7 @@ async function api(path, body, token = admin) {
       assert.equal(await submit.isEnabled(), true);
       if (live)
         await page.getByRole('textbox', { name: 'Message' }).fill(
-          'Count the attached image inputs and identify their common solid color. Respond only with the count and color.');
+          'Count the attached image inputs and identify their common solid color in your first sentence. Then write 12 short numbered sentences describing the visible color and how each attachment appears. Give your answer directly without calling tools.');
       await submit.click();
       for (const file of files)
         await page.locator('.chat-post-image').getByRole('img', { name: file.name }).waitFor();
@@ -157,6 +157,16 @@ async function api(path, body, token = admin) {
       if (live) {
         const answer = page.locator('.chat-post[data-post-id]').filter({ hasText: /(?:four|4).*red/i });
         await answer.waitFor({ timeout: 90_000 });
+        const path = chats + '/' + thread;
+        const detail = await api(path);
+        const reply = detail.replySnapshots.find(item => item.state === 'completed');
+        assert.ok(reply, 'Expected the attached turn to complete.');
+        const replay = await api(path + '/replies/' + reply.turnId + '/events');
+        const updates = replay.events.filter(event => event.state === 'responding');
+        assert.ok(updates.length >= 2, 'Expected at least two public updates before the attached turn completed.');
+        assert.equal(replay.snapshot.finalPostId, reply.finalPostId);
+        assert.equal(detail.posts.filter(post => post.kind === 'agent').length, 1);
+        console.log(`Codex image turn ${reply.turnId} published ${updates.length} public updates before canonical post ${reply.finalPostId}`);
         await page.reload();
         await page.locator(`button.chat-list-item[data-value="${thread}"]`).click();
         await answer.waitFor();
