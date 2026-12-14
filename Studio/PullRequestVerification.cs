@@ -9,7 +9,7 @@ namespace AiStudio;
 internal static class PullRequestVerification
 {
     internal const string Action = "pr_report_verification";
-    private const string Source = "pull-request-verification";
+    internal const string Source = "pull-request-verification";
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
     internal static async Task<object> ReportAsync(NpgsqlConnection conn, NpgsqlTransaction tx, IWorkTracker tracker,

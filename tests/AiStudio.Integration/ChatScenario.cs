@@ -629,8 +629,12 @@ internal static class ChatScenario
                 new { leaseToken = verificationRun.Text("leaseToken"), status = "succeeded", result = "Independent verification passed." },
                 token: runnerToken);
             var verificationFinished = await WaitForChatAsync();
-            Check(verificationFinished.GetProperty("toolResult").GetProperty("result").Text("summary") == "Independent verification passed.",
-                "Temporary workers report their results back to the delegating conversation automatically.");
+            var verificationResult = verificationFinished.GetProperty("toolResult").GetProperty("result");
+            var verdict = verificationResult.GetProperty("verification");
+            Check(verificationResult.Text("summary") == "Independent verification passed." &&
+                verdict.Text("prUrl") == "https://github.com/example/product/pull/7" &&
+                verdict.Text("headCommit") == headCommit && verdict.Text("outcome") == "pass",
+                "The exact-head Tester verdict reaches the delegating conversation automatically.");
             await FinishAsync(verificationFinished, "NO_REPLY");
             await peer.CallAsync(directPath, new { body = "Merge the approved design commit." });
             var mergeTurn = await ClaimAsync();

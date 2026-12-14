@@ -29,10 +29,16 @@ internal static class WorkContinuation
             INSERT INTO conversation_jobs(origin_turn_id,action,arguments,fingerprint,status,result)
             VALUES ($1,'work_finished','{}'::jsonb,$2,'succeeded',
                 jsonb_build_object('action','work_finished','status','succeeded','result',
-                    jsonb_build_object('runId',$3::uuid,'runStatus',$4::text,'issue',$5::text,'summary',$6::text,'error',$7::text)))
+                    jsonb_build_object('runId',$3::uuid,'runStatus',$4::text,'issue',$5::text,'summary',$6::text,'error',$7::text)
+                    || COALESCE((
+                        SELECT jsonb_build_object('verification',jsonb_build_object(
+                            'prUrl',evidence->>'prUrl','headCommit',evidence->>'headCommit','outcome',evidence->>'outcome'))
+                        FROM activities WHERE source_type=$8 AND source_id=$3
+                    ),'{}'::jsonb)))
             ON CONFLICT(origin_turn_id,action,fingerprint) DO NOTHING
             """, [job["originTurnId"], runId.ToString("D"), runId, state, job.TextValue("trackerUrl"),
-                  ConversationJobs.Clip(summary, 4000), ConversationJobs.Clip(error, 2000)], ct);
+                  ConversationJobs.Clip(summary, 4000), ConversationJobs.Clip(error, 2000),
+                  PullRequestVerification.Source], ct);
         await ConversationJobs.QueueResultsAsync(conn, tx, job.GuidValue("agentId"), ct);
     }
 
