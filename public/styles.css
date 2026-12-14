@@ -114,7 +114,7 @@ h3 {font-size:15px; font-weight:680}
 .chat-delivery-error {color:var(--danger); background:#fff0e9; padding:8px; border-radius:8px}
 .chat-activity {padding:8px; border-radius:8px; background:#eaf5ef; overflow-wrap:anywhere}
 .chat-composer {flex:none; display:grid; gap:8px; margin:8px 16px 16px; padding:12px; border:1px solid var(--chat-border); border-radius:12px; max-height:60%; overflow:auto}
-.chat-composer textarea {display:block; width:100%; min-height:44px; max-height:min(calc(8 * 24px + 18px),calc(.3 * var(--chat-viewport,100dvh))); overflow-y:auto; border:1px solid var(--chat-border); border-radius:8px; padding:8px; resize:none; font:inherit}
+[data-chat-draft] {display:block; width:100%; min-height:44px; max-height:min(calc(8 * 24px + 18px),calc(.3 * var(--chat-viewport,100dvh))); overflow-y:auto; border:1px solid var(--chat-border); border-radius:8px; padding:8px; resize:none; font:inherit}
 .chat-mentions:empty,#chat-mentions:empty {display:none}
 .chat-send-actions {align-items:end}
 .chat-send-actions>button {margin-inline-start:auto}
@@ -397,3 +397,17 @@ button.org-disclosure:hover {background:var(--paper)}
 @media(max-width:660px) {
   .page-header:has(.actions) {flex-wrap:wrap}
 }
+
+.chat-first-message {height:100%; display:grid; grid-template-rows:minmax(0,auto) auto auto; align-content:start; min-width:0; overflow-wrap:anywhere}
+.chat-first-content {overflow:auto; overscroll-behavior:contain; padding:16px}
+.chat-first-message .chat-heading {padding:0; margin-bottom:12px; border:0}
+.chat-first-notices {max-height:calc(.25 * var(--chat-viewport,100dvh)); overflow:auto; padding-inline:16px; overscroll-behavior:contain}
+.chat-first-actions {padding:8px 16px; border-top:1px solid var(--line)}
+.chat-first-actions button[type=submit] {margin-inline-start:auto}
+.chat-first-fields {display:grid; gap:12px; min-width:0; margin:0; padding:0; border:0}
+.chat-first-legend {font-weight:600; margin-bottom:8px}
+.chat-first-message p {margin:4px 0}
+.chat-first-message .assignment-picker {min-width:0; margin:8px 0}
+.chat-first-message .assignment-options {max-height:12rem; overflow:auto}
+.chat-first-message .chat-first-fields :is(input,textarea,select) {max-width:100%}
+#chat-first-message {flex:1; min-height:0}

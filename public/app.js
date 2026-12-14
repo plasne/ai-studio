@@ -1,3 +1,5 @@
+import { FirstMessage, isChatView } from './chat-first-message.js';
+
 const $ = (selector) => document.querySelector(selector);
 const content = $('#content');
 const issueResetStatus = $('#issue-reset-status');
@@ -247,6 +249,9 @@ function render() {
     const searchValue = search?.value;
     const searchFocused = search && focused === search;
     const chatFocused = focused?.id === 'chat-draft';
+    const firstMessageFocused = focused?.closest('.chat-first-message');
+    const firstMessageContent = content.querySelector('.chat-first-content');
+    const firstMessageScroll = firstMessageContent?.scrollTop;
     const timeline = content.querySelector('.chat-timeline');
     const timelineTop = timeline?.getBoundingClientRect().top;
     const timelineScroll = timeline?.scrollTop ?? 0;
@@ -257,7 +262,13 @@ function render() {
     const openMembers = content.querySelector('.chat-members')?.open;
     const chatFocusId = focused?.closest('.chat-layout') ? focused.id : '';
     content.innerHTML = markup;
+    const firstMessageRoot = $('#chat-first-message');
+    if (firstMessageRoot) {
+      state.chats.firstMessage.mount(firstMessageRoot, state.chats.list);
+    }
     sizeChatLayout();
+    if (firstMessageContent?.isConnected) firstMessageContent.scrollTop = firstMessageScroll;
+    if (firstMessageFocused && focused.isConnected) focused.focus({ preventScroll: true });
     if (issueResetStatus.textContent && !content.querySelector('#issue-filters')) issueResetStatus.textContent = '';
     if (chatFocused) {
       const draft = $('#chat-draft');
@@ -302,6 +313,7 @@ function render() {
     if (issueFilter) content.querySelector(`#issue-filters select[name="${issueFilter}"]`)?.focus({ preventScroll: true });
   }
   if (state.view === 'organization') renderOrganizationTree();
+  if (isChatView(state.view) && $('#chat-first-message')) state.chats.firstMessage.mount($('#chat-first-message'), state.chats.list);
   if (state.chats.focusHeading) {
     const heading = content.querySelector('#chat-detail-heading');
     if (heading) {
@@ -711,9 +723,13 @@ function chatState() {
     draft: '', mention: null, asked: new Set(), older: [], cursor: null, error: '', pending: false, sending: false, delivery: null };
 }
 
-async function chatRequest(path = '', body) {
-  const token = state.view === 'chat' ? state.chatGuest.token : state.token;
-  const company = state.view === 'chat' ? state.chatGuest.company : state.companyId;
+function chatSession() {
+  return state.view === 'chat'
+    ? { token: state.chatGuest.token, company: state.chatGuest.company }
+    : { token: state.token, company: state.companyId };
+}
+
+async function chatRequest(path = '', body, { token, company } = chatSession()) {
   const route = path === '/session' ? path : `/${encodeURIComponent(company)}${path}`;
   const response = await fetch(`/api/chats${route}`, {
     method: body ? 'POST' : 'GET',
@@ -773,32 +789,46 @@ async function refreshChats() {
     if (state.chats === chat && chat.selected === selected) chat.error = error.message;
   } finally {
     chat.pending = false;
-    if (state.chats === chat && ['inbox', 'chat'].includes(state.view)) render();
+    if (state.chats === chat && isChatView(state.view)) {
+      render();
+      if (chat.focusComposer && chat.thread?.chat.id === chat.focusComposer && !chat.firstMessage?.active) {
+        $('#chat-draft')?.focus();
+        chat.focusComposer = null;
+      }
+    }
     if (state.chats === chat && selected !== chat.selected && ['inbox', 'chat'].includes(state.view)) refreshChats();
   }
 }
 
-function selectChat(id) {
+function selectChat(id, focusComposer = false) {
   const chat = state.chats;
+  chat.firstMessage?.close();
   if (chat.selected !== id) {
     Object.assign(chat, { selected: id, thread: null, older: [], cursor: null, draft: '', mention: null, asked: new Set(), error: '' });
   }
   const history = content.querySelector('.chat-history-scroll');
   if (history?.clientHeight) chat.historyScroll = history.scrollTop;
   chat.pane = 'detail';
-  chat.focusHeading = true;
+  chat.focusComposer = focusComposer ? id : null;
+  chat.focusHeading = !focusComposer;
   render();
   if (chat.thread) return;
   return refreshChats();
 }
 
-function showChatHistory() {
+function showChatHistory(resumeId) {
   const chat = state.chats;
+  chat.firstMessage?.close();
   chat.pane = 'history';
   chat.focusHeading = false;
+  chat.focusComposer = null;
   render();
   const row = [...content.querySelectorAll('.chat-list-item')].find(item => item.dataset.value === chat.selected);
-  (row ?? content.querySelector('[data-action="chat-new"]'))?.focus({ preventScroll: true });
+  const resume = [...content.querySelectorAll('[data-action="chat-resume-first"]')]
+    .find(button => button.dataset.value === resumeId);
+  if (resume) resume.focus();
+  else ((resumeId === undefined ? row : null) ?? content.querySelector('[data-action="chat-new"]'))
+    ?.focus({ preventScroll: true });
 }
 
 function sizeChatLayout() {
@@ -809,7 +839,7 @@ function sizeChatLayout() {
   const offset = viewport?.scale === 1 && height < window.innerHeight ? -viewport.offsetTop : window.scrollY;
   layout.style.setProperty('--chat-viewport', `${height}px`);
   layout.style.setProperty('--chat-top', `${Math.max(0, layout.getBoundingClientRect().top + offset)}px`);
-  const draft = layout.querySelector('#chat-draft');
+  const draft = layout.querySelector('[data-chat-draft]');
   if (draft) sizeChatDraft(draft);
 }
 
@@ -842,16 +872,19 @@ function renderInbox() {
   const chat = state.chats;
   const list = chat.list;
   const thread = chat.thread;
+  const firstMessage = list ? (chat.firstMessage ??= setupFirstMessage(chat, list)) : null;
+  if (firstMessage) firstMessage.mount(null, list);
   const retry = button('Retry', 'chat-refresh');
   const actions = `${list?.canAddPeople ? button('Add person', 'chat-add-person') : ''}
     ${state.view === 'chat' ? button('Sign out', 'chat-sign-out') : ''}`;
   const threads = list?.threads.length ? `<ul class="chat-list">${list.threads.map(item => `<li>
-    <button class="chat-list-item" type="button" data-action="chat-select" data-value="${escape(item.id)}"${chat.selected === item.id ? ' aria-current="true"' : ''}>
+    <button class="chat-list-item" type="button" data-action="chat-select" data-value="${escape(item.id)}"${!firstMessage?.active && chat.selected === item.id ? ' aria-current="true"' : ''}>
       <span class="chat-list-meta"><strong>${escape(item.title)}</strong>${chatTime(item.updatedAt)}</span>
       ${item.preview ? `<span class="chat-preview">${escape(item.preview)}</span>` : ''}
     </button></li>`).join('')}</ul>` : list ? chatStatus('No chats yet', 'Choose New chat to start.')
       : chat.error ? chatStatus('Couldn’t load chats', chat.error, retry) : chatStatus('Loading chats…');
-  const details = thread ? renderChatThread(chat, list, thread)
+  const details = firstMessage?.active ? '<div id="chat-first-message"></div>'
+    : thread ? renderChatThread(chat, list, thread)
     : chat.selected ? chat.error ? chatStatus('Couldn’t load chat', chat.error, retry)
       : chatStatus('Loading chat…') : chatStatus('Select a chat');
   return `<section class="panel chat-layout" data-pane="${chat.pane}" aria-label="Chats">
@@ -859,11 +892,12 @@ function renderInbox() {
       <header class="chat-history-heading"><h1 id="chat-history-heading">Chats</h1>
         ${list ? button('+ New chat', 'chat-new', '', 'primary') : ''}</header>
       <div class="chat-history-scroll">${!chat.selected && chat.error && list ? chatStatus('Couldn’t refresh chats', chat.error, retry) : ''}
-        ${threads}</div>
+        ${threads}
+        ${firstMessage?.actions(list) || ''}</div>
       ${actions.trim() ? `<div class="actions chat-history-actions">${actions}</div>` : ''}
     </aside>
     <section class="chat-detail" aria-label="Conversation">
-      ${chat.selected ? `<div class="chat-back">${button('‹ Chats', 'chat-back')}</div>` : ''}
+      ${chat.selected && !firstMessage?.active ? `<div class="chat-back">${button('‹ Chats', 'chat-back')}</div>` : ''}
       ${details}
     </section>
   </section>`;
@@ -891,7 +925,7 @@ function renderChatThread(chat, list, thread) {
       `<p class="subtext chat-activity">${escape(reply.name)} · ${escape(labels[reply.status] ?? reply.status)}</p>`).join('')}
     </div>
     <form id="chat-composer" class="chat-composer" aria-label="Compose a message">
-      <textarea id="chat-draft" name="body" rows="1" maxlength="20000" aria-label="Message" placeholder="Write a message or @mention someone" required>${escape(chat.draft)}</textarea>
+      <textarea id="chat-draft" data-chat-draft name="body" rows="1" maxlength="20000" aria-label="Message" placeholder="Write a message or @mention someone" required>${escape(chat.draft)}</textarea>
       <div id="chat-mentions">${chatMentionChoices(chat)}</div>
       ${delivery?.state === 'rejected' ? '<p class="chat-delivery-error">Message wasn’t sent. Review the message and try again.</p>'
         : delivery?.state === 'unconfirmed' ? '<p class="chat-delivery-error">Couldn’t confirm delivery. Check the chat before sending again.</p>' : ''}
@@ -923,22 +957,21 @@ function chatMentionChoices(chat) {
     button(`@${member.name}`, 'chat-mention', member.id)).join('')}</div>` : '';
 }
 
-function chatNewForm() {
-  const list = state.chats.list;
-  if (!list) return;
-  const picker = (kind, title, participants) => `<fieldset class="assignment-picker"><legend>${title}</legend>
-    <div class="assignment-options">${participants.map(person => `<label class="assignment-option">
-      <input type="checkbox" name="${kind}" value="${escape(person.id)}"><span>${escape(person.name)}</span></label>`).join('') ||
-      '<p class="subtext">No other participants available.</p>'}</div></fieldset>`;
-  openForm('New chat', [
-    field('title', 'Chat name', 'text', { required: true, maxLength: 160 }),
-    picker('people', 'People', list.people.filter(person => person.id !== list.id)),
-    picker('agents', 'Agents', list.agents),
-  ], 'Create chat', async ({ title }) => {
-    const values = new FormData(dialogBody.querySelector('form'));
-    const { id } = await chatRequest('', { title, people: values.getAll('people'), agents: values.getAll('agents') });
-    dialog.close();
-    await selectChat(id);
+function setupFirstMessage(chat, list) {
+  const session = chatSession();
+  const view = state.view;
+  return new FirstMessage({
+    scope: `${session.company}:${list.id}`,
+    request: (path, body) => chatRequest(path, body, session),
+    escape,
+    back: resumeId => showChatHistory(resumeId ?? ''),
+    render,
+    sizeDraft: sizeChatDraft,
+    navigate: (id, active) => {
+      if (state.chats !== chat || state.view !== view) return;
+      if (active) selectChat(id, true);
+      else refreshChats();
+    },
   });
 }
 
@@ -2555,6 +2588,10 @@ function selectView(view) {
   if (!Object.hasOwn(views, view)) return;
   const leavingReviewer = ['approvals', 'chat'].includes(state.view) && !['approvals', 'chat'].includes(view);
   if ((state.view === 'chat') !== (view === 'chat')) state.chats = chatState();
+  if (state.view !== view && isChatView(state.view)) {
+    state.chats.firstMessage?.close();
+    state.chats.focusComposer = null;
+  }
   if (state.view !== view && dialog.open) dialog.close();
   state.view = view;
   if (location.hash !== `#${view}`) history.pushState(null, '', `#${view}`);
@@ -2568,17 +2605,28 @@ function selectView(view) {
   if (leavingReviewer) refresh();
 }
 
+function openFirstMessage(id) {
+  const chat = state.chats;
+  if (!chat.firstMessage) return;
+  chat.pane = 'detail';
+  chat.focusHeading = false;
+  chat.focusComposer = null;
+  chat.firstMessage.open(id);
+}
+
 const actions = {
-  'chat-new': chatNewForm,
+  'chat-new': () => openFirstMessage(),
+  'chat-resume-first': openFirstMessage,
   'chat-sign-out': () => {
+    state.chats.firstMessage?.clear();
     state.chatGuest = { token: '', company: null };
     state.chats = chatState();
     sessionStorage.removeItem('ai-studio-chat-token');
     render();
   },
   'chat-add-person': chatPersonForm,
-  'chat-select': selectChat,
-  'chat-back': showChatHistory,
+  'chat-select': id => selectChat(id),
+  'chat-back': () => showChatHistory(),
   'chat-refresh': refreshChats,
   'chat-mention': (id) => {
     const chat = state.chats;
@@ -2777,7 +2825,7 @@ document.addEventListener('click', async (event) => {
 });
 
 document.addEventListener('keydown', (event) => {
-  if (event.key === 'Enter' && event.target.id === 'chat-draft') {
+  if (event.key === 'Enter' && event.target.matches('[data-chat-draft]')) {
     // IME confirmation can arrive after compositionend with isComposing already false.
     if (event.defaultPrevented || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey ||
         event.isComposing || event.keyCode === 229) return;
