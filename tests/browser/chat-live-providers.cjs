@@ -355,13 +355,22 @@ async function verifyOlderRetry(browser, company) {
     assert.equal(completedRetry.id, completeTurn.id);
     await completedRow.getByRole('status').filter({ hasText: 'Working' }).waitFor();
     await context.setOffline(true);
+    await completedRow.getByRole('status').filter({ hasText: 'Interrupted · Reconnecting' }).waitFor();
     await finish(completedRetry, 'succeeded', 'Canonical older retry answer.');
+    const completed = (await api(`${threadPath}/replies/${completedRetry.id}/events`)).snapshot;
+    assert.equal(completed.attempt, 2);
+    assert.equal(completed.state, 'completed');
+    assert.ok(completed.finalPostId);
+    assert.equal(await page.locator(`[data-chat-post="${completed.finalPostId}"]`).count(), 0);
     await context.setOffline(false);
-    await open();
+    // Keep the chat open so polling has to reconcile the retry with the canonical post.
     const canonical = page.locator('[data-chat-post]').getByText('Canonical older retry answer.', { exact: true });
     await canonical.waitFor();
     assert.equal(await canonical.count(), 1);
+    assert.equal(await page.locator(`[data-chat-post="${completed.finalPostId}"]`).count(), 1);
     assert.equal(await completedRow.count(), 0);
+    assert.deepEqual((await api(threadPath)).posts.filter(post => post.kind === 'agent')
+      .map(post => post.id), [completed.finalPostId]);
 
     const earlier = page.getByRole('button', { name: 'Earlier messages', exact: true });
     await waitFor(async () => await canceledRow.isVisible() || await earlier.isVisible(),
@@ -380,7 +389,7 @@ async function verifyOlderRetry(browser, company) {
     assert.equal(await canceledRow.getAttribute('data-reply-attempt'), '2');
     assert.equal(await canceledRow.locator('p').textContent(), 'Retained older partial.');
     assert.equal(await canceledRow.getByRole('status').textContent(), 'Canceled');
-    console.log('Older retry DOM recovered one canonical post and a retained canceled partial with Retry after two offline reloads');
+    console.log(`Older retry ${completedRetry.id} recovered canonical post ${completed.finalPostId} exactly once in the open chat after reconnect. The canceled retry retained its partial and Retry after reopening.`);
   } finally {
     await context.close();
   }

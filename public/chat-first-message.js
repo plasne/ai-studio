@@ -174,6 +174,7 @@ ${this.escape(draft.body)}</textarea></label>
   }
 
   keydown(event) {
+    if (event.isComposing || event.keyCode === 229) return;
     if (event.target.name === 'query') {
       const options = [...this.form.querySelectorAll('[data-first=picker] input')];
       if (event.key === 'ArrowDown' || event.key === 'ArrowUp' || event.key === 'Escape' || event.key === 'Enter') {
@@ -181,7 +182,7 @@ ${this.escape(draft.body)}</textarea></label>
         if (event.key === 'ArrowDown') options[0]?.focus();
         if (event.key === 'ArrowUp') options.at(-1)?.focus();
         if (event.key === 'Escape') { event.target.value = ''; this.update(); }
-        if (event.key === 'Enter' && !event.isComposing && !event.repeat && options.length === 1) options[0].click();
+        if (event.key === 'Enter' && !event.repeat && options.length === 1) options[0].click();
       }
     } else if (event.target.matches('[data-first=picker] input')) {
       const options = [...this.form.querySelectorAll('[data-first=picker] input')];

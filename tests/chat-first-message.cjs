@@ -334,19 +334,65 @@ async function checkShortViewport(page, repo, worker) {
       assert.ok(await picker.evaluate(node => node === document.activeElement));
       assert.ok(await submit.isDisabled());
       await picker.fill('Jo');
+      const option = page.getByRole('checkbox', { name: 'Jo · Person' });
+      for (const key of ['Enter', 'Escape', 'ArrowUp', 'ArrowDown']) {
+        const uncanceled = await picker.evaluate((input, key) => input.dispatchEvent(new KeyboardEvent('keydown', {
+          key, isComposing: true, bubbles: true, cancelable: true,
+        })), key);
+        assert.ok(uncanceled, `Composing ${key} must remain uncanceled`);
+        assert.ok(await picker.evaluate(input => input === document.activeElement));
+        assert.equal(await picker.inputValue(), 'Jo');
+        assert.equal(await option.isChecked(), false);
+      }
+      const confirmation = await picker.evaluate(input => input.dispatchEvent(new KeyboardEvent('keydown', {
+        key: 'Enter', keyCode: 229, bubbles: true, cancelable: true,
+      })));
+      assert.ok(confirmation, 'IME confirmation must remain uncanceled');
+      assert.equal(await option.isChecked(), false);
       await picker.press('ArrowDown');
+      assert.ok(await option.evaluate(input => input === document.activeElement));
+      await page.keyboard.press('Escape');
+      assert.ok(await picker.evaluate(input => input === document.activeElement));
+      await picker.press('ArrowUp');
+      assert.ok(await option.evaluate(input => input === document.activeElement));
       await page.keyboard.press('Enter');
+      assert.ok(await option.isChecked());
+      await picker.press('Enter');
+      assert.equal(await option.isChecked(), false);
+      await picker.press('Enter');
+      assert.ok(await option.isChecked());
+      await picker.press('Escape');
+      assert.equal(await picker.inputValue(), '');
+      assert.ok(await option.isChecked());
       const initialHeight = await message.evaluate(node => node.clientHeight);
       await message.fill(Array.from({ length: 12 }, (_, index) => `Line ${index + 1}`).join('\n'));
       assert.ok(await message.evaluate((node, initial) => node.clientHeight > initial && node.scrollHeight > node.clientHeight, initialHeight));
-      await message.fill('One first message');
+      const unsent = 'One first message\nExact unsent text  ';
+      await message.fill(unsent);
       assert.ok(await fits());
       assert.equal((await call(path)).threads.length, 0);
       await page.getByRole('button', { name: 'Back', exact: true }).click();
       assert.ok(await start.evaluate(node => node === document.activeElement));
+      const seeded = await page.evaluate(body => {
+        const key = Object.keys(localStorage).find(key =>
+          key.startsWith('ai-studio-chat-first:') && JSON.parse(localStorage.getItem(key)).body === body);
+        if (!key) return false;
+        const prefix = key.slice(0, key.lastIndexOf(':') + 1);
+        localStorage.setItem(prefix + crypto.randomUUID(), '{broken JSON');
+        const invalid = crypto.randomUUID();
+        localStorage.setItem(prefix + invalid, JSON.stringify({ id: invalid, body: [] }));
+        return true;
+      }, unsent);
+      assert.ok(seeded, 'Expected to seed invalid records alongside a saved draft');
       await page.reload();
+      const resume = page.getByRole('button', { name: /Resume draft/ });
+      await resume.waitFor();
+      assert.equal(await resume.count(), 1);
       await page.getByRole('button', { name: /Resume draft.*Jo/ }).click();
-      assert.equal(await message.inputValue(), 'One first message');
+      assert.equal(await message.inputValue(), unsent);
+      assert.ok(await option.isChecked());
+      console.log(`PASS ${width}px: participant IME shortcuts, normal keyboard navigation, and exact draft recovery alongside invalid records.`);
+      await message.fill('One first message');
 
       const pattern = firstMessagePattern;
       let posts = 0;
