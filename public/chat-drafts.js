@@ -40,3 +40,13 @@ export function clearChatDraftScope(scope) {
   }
   for (const key of keys) if (key.startsWith(scope)) saveChatDraft(key, null);
 }
+
+export function applyChatHideCursor(scope, thread, cursor) {
+  if (!scope || !cursor) return;
+  const key = `${scope}${thread}:`;
+  const cursorKey = `${key}hidden-through`;
+  if (readChatDraft(cursorKey) === cursor) return;
+  saveChatDraft(`${key}draft`, null);
+  saveChatDraft(`${key}position`, null);
+  saveChatDraft(cursorKey, cursor);
+}

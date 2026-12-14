@@ -1,4 +1,4 @@
-import { chatDraftScope, readChatDraft, saveChatDraft, chatDraftStorageFailed, clearChatDraftScope } from './chat-drafts.js';
+import { chatDraftScope, readChatDraft, saveChatDraft, chatDraftStorageFailed, clearChatDraftScope, applyChatHideCursor } from './chat-drafts.js';
 
 const $ = (selector) => document.querySelector(selector);
 const content = $('#content');
@@ -895,6 +895,8 @@ async function refreshChats() {
     }) : null]);
     if (state.chats !== chat) return;
     chat.list = list;
+    const scope = currentChatDraftScope();
+    for (const [id, cursor] of Object.entries(list.hiddenThrough ?? {})) applyChatHideCursor(scope, id, cursor);
     if (selected && chat.selected === selected && !thread) {
       Object.assign(chat, { selected: '', thread: null, older: [], cursor: null, pane: 'history', historyRestore: null });
     }
@@ -906,7 +908,7 @@ async function refreshChats() {
         chat.older = [...chat.older, ...chat.thread.posts.filter(post => !ids.has(post.id))];
       }
       chat.thread = thread;
-      const key = chatDraftKey(currentChatDraftScope(), selected);
+      const key = chatDraftKey(scope, selected);
       const { operation } = getChatDraft(key);
       if (operation && thread.posts.some(post => post.operationId === operation.operationId)) {
         completeChatSend(key, operation, true);

@@ -281,7 +281,32 @@ async function main() {
     await page.goto(origin + '/#inbox');
     await open('Alpha');
     await waitValue(field, 'Operator only');
+    await open('Beta');
+    await field.fill('Clear when hidden elsewhere');
+    if (process.env.STUDIO_CHECK_HIDE_CURSOR) {
+      const { posts: history } = await call(betaPath);
+      const hidden = await call(betaPath + '/hide', { lastSeen: history.at(-1).id });
+      assert.equal(hidden.visible, false);
+      await waitValue(field, '');
+      await call(betaPath, { body: 'Restored by another member' }, guest.token);
+      await row('Beta').waitFor();
+    } else {
+      const hideCursor = randomUUID();
+      await page.route('**/api' + chats, async route => {
+        const response = await route.fetch();
+        const list = await response.json();
+        await route.fulfill({ response, json: { ...list, hiddenThrough: { ...list.hiddenThrough, [b]: hideCursor } } });
+      });
+      await waitValue(field, '');
+    }
+    await field.fill('Composed after restoration');
+    await page.reload();
+    await open('Beta');
+    await waitValue(field, 'Composed after restoration');
+    await open('Alpha');
+    await waitValue(field, 'Operator only');
     assert.deepEqual(errors, []);
+    console.log('PASS #22 visibility cursor clears the targeted draft once and preserves drafts composed after restoration');
     console.log('PASS account separation and sign-out clearing without touching the operator draft');
   } finally {
     await browser.close();
