@@ -98,6 +98,10 @@ input[type=search] { width:100%; min-height:44px; background:var(--cp-surface); 
 .heading { flex:1; min-width:0 }
 .heading h1 { font-size:18px; line-height:1.2; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
 .heading small { display:block; font-size:12px }
+.run-control { display:flex; align-items:center; flex:none; gap:4px; min-width:44px; padding:0 4px; font-size:12px; line-height:1.25; text-align:left }
+.run-control svg { flex:none }
+.run-context { max-width:84px; overflow-wrap:anywhere }
+.run-context small { display:block; font-size:11px }
 .compact { display:none !important }
 .timeline { overflow:auto; overscroll-behavior:contain; scrollbar-gutter:stable; min-height:0 }
 .reading { max-width:680px; padding:16px 20px; margin:auto; overflow-wrap:anywhere }
@@ -129,6 +133,8 @@ dialog p { margin:4px 0 8px }
 .outlined,.chip { border:1px solid var(--cp-text-soft) }
 .chip { border-radius:10px; padding-left:8px; font-size:13px }
 .picker { margin-top:8px }
+.history-boundary { padding:8px; border-inline-start:2px solid var(--cp-accent); background:var(--cp-surface-soft); font-size:14px }
+#picker-gate { font-size:13px }
 [role=listbox] { max-height:148px; overflow:auto; margin:8px 0; padding:4px; display:grid; gap:2px }
 [role=option] { min-height:44px; display:flex; justify-content:space-between; gap:8px; align-items:center; padding:0 8px; border-radius:6px; cursor:pointer }
 [role=option].active { outline:2px solid var(--cp-accent); outline-offset:-2px }
@@ -144,8 +150,19 @@ dialog p { margin:4px 0 8px }
   .toolbar { padding:0 4px; min-height:48px; gap:0 }
   .heading h1 { font-size:16px }
   .heading small { display:none }
+  .run-context { max-width:60px }
   .reading { padding:8px 12px }
   .composer { padding:4px 8px 8px }
+}
+@media (max-height:480px) {
+  dialog:has(.picker) { padding:12px }
+  dialog:has(.picker) h2 { line-height:1.2 }
+  dialog:has(.picker) p { margin:4px 0 }
+  .picker { margin-top:4px }
+  [role=listbox] { max-height:96px; margin:4px 0; padding:2px }
+  #picker-status { font-size:13px }
+  .history-boundary { padding:4px 8px; line-height:1.3 }
+  #picker-gate { line-height:1.3 }
 }
 </style>
 <div class="shell" id="shell">
@@ -161,7 +178,7 @@ dialog p { margin:4px 0 8px }
       <div class="heading"><h1 id="title" tabindex="-1"></h1><small id="subtitle"></small></div>
       <button class="icon" id="participants" aria-label="Participants" title="Participants" data-icon="people"></button>
       <button class="icon" id="add" aria-label="Add people" title="Add people" data-icon="add"></button>
-      <button class="icon" id="run" aria-label="Run summary" title="Run summary" data-icon="run"></button>
+      <button class="run-control" id="run"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4M7 11h2l2-3 2 5 2-2h2"/></svg><span class="run-context"><strong id="run-agent"></strong><small id="run-label"></small></span></button>
       <button class="icon" id="more" aria-label="Chat options" title="Chat options" data-icon="more"></button>
     </header>
     <section class="timeline" tabindex="0" aria-label="Transcript"><div class="reading" id="reading"></div></section>
@@ -190,7 +207,6 @@ const paths = {
   back: '<path d="m15 5-7 7 7 7"/>',
   people: '<circle cx="9" cy="8" r="3"/><path d="M3 19v-2a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v2m1-14a3 3 0 0 1 0 6m2 2a4 4 0 0 1 3 4v2"/>',
   add: '<circle cx="9" cy="8" r="3"/><path d="M3 19v-2a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v2m4-14v8m-4-4h8"/>',
-  run: '<rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4M7 11h2l2-3 2 5 2-2h2"/>',
   more: '<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>',
   attach: '<path d="m8 13 6-6a3 3 0 0 1 4 4l-8 8a5 5 0 0 1-7-7l9-9m-6 12 7-7"/>',
   send: '<path d="M12 20V4m-7 7 7-7 7 7"/>',
@@ -201,34 +217,38 @@ for (const el of document.querySelectorAll('[data-icon]')) {
 const escape = text => String(text).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]);
 const params = new URLSearchParams(location.search);
 const scenario = params.get('case');
+const simulateAdd = scenario === 'add-preview';
 const directory = [
   {id:'mara', name:'Mara Vale', kind:'Person'}, {id:'ivo', name:'Ivo Reed', kind:'Person'},
   {id:'atlas', name:'Atlas', kind:'Agent'}, {id:'quill', name:'Quill', kind:'Agent'},
+  {id:'fern', name:'Fern', kind:'Agent'},
 ];
 const person = id => directory.find(p => p.id === id);
 const names = ids => ids.map(id => person(id).name).join(', ');
+const pendingRun = {runner:'Pending — not started', harness:'Pending', model:'Pending'};
 const runs = {
-  R17: {runner:'Studio West', harness:'Codex', model:'Unavailable — not reported'},
-  R18: {runner:'Studio East', harness:'Claude Code', model:'Claude Sonnet 4.6'},
-  R19: {runner:'Pending — not started', harness:'Pending', model:'Pending'},
+  R16: {agent:'quill', runner:'Studio West', harness:'Claude Code', model:'Claude Sonnet 4.6'},
+  R17: {agent:'atlas', runner:'Studio West', harness:'Codex', model:'Unavailable — not reported'},
+  R18: {agent:'quill', runner:'Studio East', harness:'Claude Code', model:'Claude Sonnet 4.6'},
+  R19: {agent:'quill', pending:true, ...pendingRun},
 };
 const intake = [
   {id:'p1', kind:'user', by:'You', time:'10:24', text:'Can we make the field guide easier to skim before the trail opens?'},
   {id:'p2', kind:'reply', by:'Atlas', time:'10:25', text:'Start with the trailhead map. Move seasonal notes into a short checklist people can scan on the way out.', run:'R17'},
   {id:'raw1', kind:'worker', text:'Routine worker output'},
   {id:'silent1', kind:'silent', text:'No reply'},
-  {id:'switch1', kind:'environment', run:'R18'},
-  {id:'switch1', kind:'environment', run:'R18'},
-  {id:'p3', kind:'reply', by:'Atlas', time:'10:28', text:'The checklist now leads with what to bring, where to refill water, and when the gate closes.', run:'R18'},
+  {id:'switch1', kind:'environment', previousRun:'R16', run:'R18'},
+  {id:'switch1', kind:'environment', previousRun:'R16', run:'R18'},
+  {id:'p3', kind:'reply', by:'Quill', time:'10:28', text:'The checklist now leads with what to bring, where to refill water, and when the gate closes.', run:'R18'},
 ];
 const changedEnvironment = intake.slice(-3);
 let chats = [
-  {id:'field', title:'Trail guide', members:['mara','atlas'], run:scenario === 'switch' ? 'R17' : 'R18',
+  {id:'field', title:'Trail guide', members:['mara','atlas','quill'], run:scenario === 'switch' ? 'R16' : 'R18',
     posts:scenario === 'switch' ? intake.slice(0, -3) : intake, preview:'Field notes and a checklist'},
   ...(scenario === 'empty' ? [] : [{id:'signs', title:'Wayfinding signs', members:['quill'], run:'R19', posts:[], preview:'Waiting for the first note'}]),
 ];
 if (scenario === 'action') intake.push({id:'need1', kind:'action', text:'Atlas needs your approval before it can continue.'});
-let next = 0, selected = 'field', returnTo, noticeTimer, picker, hideFailed = false, sendFailed = false;
+let next = 0, nextRun = 19, selected = 'field', returnTo, noticeTimer, picker, hideFailed = false, sendFailed = false;
 const drafts = {};
 const draft = () => drafts[selected] ??= {text:'', members:[], files:[], ask:null, position:null};
 const active = () => chats.find(chat => chat.id === selected);
@@ -316,6 +336,16 @@ function renderAttachments() {
     `<div class="attachment"><img src="${escape(f.url)}" alt=""><span>${escape(f.name)} · Ready</span><button type="button" data-remove-file="${i}" aria-label="Remove ${escape(f.name)}">×</button></div>`
   ).join('');
 }
+function renderRunContext() {
+  const id = active()?.run;
+  const run = runs[id];
+  const agent = run ? person(run.agent).name : '';
+  const label = run ? `Run ${id}` : 'Runs';
+  $('run-agent').textContent = agent;
+  $('run-label').textContent = label;
+  $('run').title = run ? `Run summary: ${agent} · ${label}` : 'Run summary';
+  $('run').setAttribute('aria-label', $('run').title);
+}
 function render(follow = true) {
   list();
   const chat = active(), enabled = Boolean(chat || selected === 'new');
@@ -323,6 +353,7 @@ function render(follow = true) {
   $('subtitle').textContent = enabled ? `${members().length + 1} participants` : '';
   for (const id of ['participants','add','composer-wrap']) $(id).hidden = !enabled;
   for (const id of ['run','more']) $(id).hidden = !chat;
+  renderRunContext();
   $('add').setAttribute('aria-label', selected === 'new' ? 'Choose recipients' : 'Add people');
   $('add').title = $('add').getAttribute('aria-label');
   $('message').value = enabled ? draft().text : '';
@@ -352,6 +383,7 @@ $('back').onclick = () => {
 };
 function openPicker(origin) {
   const isNew = selected === 'new';
+  const canSave = isNew || simulateAdd;
   picker = {chosen:new Set(isNew ? members() : []), existing:isNew ? [] : [...members()], options:[], index:-1};
   openDialog(isNew ? 'Choose recipients' : 'Add people', `
     <p class="muted">${isNew ? 'You are included automatically.' : `Already here: You${members().length ? `, ${escape(names(members()))}` : ''}.`}</p>
@@ -360,20 +392,25 @@ function openPicker(origin) {
       aria-controls="results" aria-expanded="true" aria-autocomplete="list">
     <div id="results" role="listbox" aria-label="People and agents" aria-multiselectable="true"></div>
     <p class="muted" id="picker-status" role="status"></p>
-    <div class="dialog-actions"><button id="picker-cancel">Cancel</button><button class="primary" id="picker-save">${isNew ? 'Use recipients' : 'Add selected'}</button></div>`,
+    ${isNew ? '' : `<p class="history-boundary" id="history-boundary">New people and agents can’t access messages, attachments, or run details from before they join.</p>
+    <p class="muted" id="picker-gate">${simulateAdd ? 'Simulation only. No real access is granted.' : 'Adding is off until access limits can be enforced.'}</p>`}
+    <div class="dialog-actions"><button id="picker-cancel">Cancel</button><button class="primary" id="picker-save" ${isNew ? '' : 'aria-describedby="history-boundary picker-gate"'}>${isNew ? 'Use recipients' : 'Add selected'}</button></div>`,
     origin, 'query');
   $('picker-cancel').onclick = close;
   $('picker-save').onclick = () => {
+    if (!canSave || (!isNew && !picker.chosen.size)) return;
     if (isNew) draft().members = [...picker.chosen];
     else active().members.push(...picker.chosen);
     if (!members().includes(draft().ask)) draft().ask = null;
     persist(); render(false); close();
-    announce(isNew ? `${members().length} recipients selected.` : 'Participants added.');
+    announce(isNew ? `${members().length} recipients selected.` : 'Participants added in this simulation.');
   };
   $('query').oninput = () => { picker.index = -1; updatePicker(); };
   $('query').onkeydown = event => {
     const {key} = event;
-    if (event.isComposing || !picker.options.length) return;
+    if (event.isComposing) return;
+    if (key === 'Escape') { event.preventDefault(); close(); return; }
+    if (!picker.options.length) return;
     if (key === 'ArrowDown' || key === 'ArrowUp') {
       event.preventDefault();
       const last = picker.options.length - 1;
@@ -412,7 +449,7 @@ function updatePicker() {
   $('chosen').innerHTML = [...picker.chosen].map(id =>
     `<span class="chip">${person(id).name}<button data-remove="${id}" aria-label="Remove ${person(id).name}">×</button></span>`).join('');
   $('picker-status').textContent = `${picker.chosen.size} selected${picker.options.length ? '.' : ' · No matching people or agents.'}`;
-  $('picker-save').disabled = selected !== 'new' && !picker.chosen.size;
+  $('picker-save').disabled = selected !== 'new' && (!simulateAdd || !picker.chosen.size);
 }
 $('add').onclick = () => openPicker($('add'));
 $('participants').onclick = () => {
@@ -434,14 +471,16 @@ $('delivery').onclick = () => {
 };
 function openRun(id, origin) {
   const run = runs[id] ?? {runner:'Unavailable', harness:'Unavailable', model:'Unavailable'};
-  const canSimulate = scenario === 'switch' && origin === $('run') && active()?.id === 'field' && active().run === 'R17';
-  openDialog(`Run ${id ?? 'summary'}`, `<p class="muted">${id === 'R19' ? 'Waiting for execution to start.' : id ? 'Execution details reported for this run.' : 'No execution recorded for this chat.'}</p>
+  const canSimulate = scenario === 'switch' && origin === $('run') && active()?.id === 'field' && active().run === 'R16';
+  openDialog(run.agent ? `${person(run.agent).name} · Run ${id}` : 'Run summary',
+    `<p class="muted">${run.pending ? 'Waiting for execution to start.' : run.agent ? 'Execution details reported for this run.' : 'No execution recorded for this chat.'}</p>
     <dl class="run"><dt>Runner</dt><dd>${run.runner}</dd><dt>Harness</dt><dd>${run.harness}</dd><dt>Model</dt><dd>${run.model}</dd></dl>
     ${canSimulate ? '<button class="outlined" id="simulate">Simulate next execution</button>' : ''}${done}`, origin, 'done');
   $('done').onclick = close;
   if (canSimulate) $('simulate').onclick = () => {
     active().run = 'R18';
     active().posts.push(...changedEnvironment);
+    renderRunContext();
     renderTimeline(true);
     close();
     announce('Execution environment changed. Run R18 is available in the transcript.');
@@ -556,18 +595,20 @@ $('composer').onsubmit = e => {
   persist(); render(); $('message').focus();
   announce('Message sent.');
   if (asked) {
-    const post = {id:`r-local-${++next}`, kind:'reply', by:person(asked).name, time:'Now', text:'', run:'R18', state:'Queued'};
+    const post = {id:`r-local-${++next}`, kind:'reply', agent:asked, by:person(asked).name, time:'Now', text:'', state:'Queued'};
     chat.posts.push(post);
-    chat.run = 'R19';
-    renderTimeline(true);
     startReply(chat, post);
   }
 };
 function startReply(chat, post) {
+  const id = `R${++nextRun}`;
+  runs[id] = {agent:post.agent, pending:true, ...pendingRun};
+  chat.run = id;
   post.state = 'Queued';
-  if (active() === chat) renderTimeline(true);
+  if (active() === chat) { renderRunContext(); renderTimeline(true); }
   post.timer = setTimeout(() => {
-    chat.run = 'R18';
+    runs[id] = {agent:post.agent, runner:'Studio East', harness:'Unavailable — not reported', model:'Unavailable — not reported'};
+    post.run = id;
     post.state = 'Responding';
     post.text = 'I can turn those notes into';
     const update = () => {

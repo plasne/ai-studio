@@ -42,12 +42,12 @@
       },
       "checks": [
         "Focused idle layout, reachable 44px attach/send, no document overflow",
-        "Quiet transcript, environment dedupe, historical reply binding, actual and unavailable fields",
-        "Existing and new picker: keyboard filter/select/remove, focus return, participant list, create on send; pending run",
+        "Quiet transcript; two agents with Atlas R17 receipt independent of Quill R18 header; actual and unavailable fields",
+        "Pre-confirmation disclosure, disabled existing add, simulated add, keyboard selection/removal and focus return; independent new-chat send; named pending run",
         "Simulated observed environment switch adds one event and opens its run receipt",
         "Action-required disclosure and separate authorized diagnostics preview",
         "Personal hide Escape/focus, failure and retry, successor and last-chat empty state, newer-message draft protection",
-        "Draft text and image restore on reload, Shift+Enter and synthetic IME guard, send rejection/retry once, reply stop/partial/retry without repost"
+        "Draft text/image restore, Shift+Enter and synthetic IME guard, send rejection/retry, reply stop/partial/retry without repost or rebinding older receipt"
       ]
     },
     {
@@ -91,12 +91,12 @@
       },
       "checks": [
         "Focused idle layout, reachable 44px attach/send, no document overflow",
-        "Quiet transcript, environment dedupe, historical reply binding, actual and unavailable fields",
-        "Existing and new picker: keyboard filter/select/remove, focus return, participant list, create on send; pending run",
+        "Quiet transcript; two agents with Atlas R17 receipt independent of Quill R18 header; actual and unavailable fields",
+        "Pre-confirmation disclosure, disabled existing add, simulated add, keyboard selection/removal and focus return; independent new-chat send; named pending run",
         "Simulated observed environment switch adds one event and opens its run receipt",
         "Action-required disclosure and separate authorized diagnostics preview",
         "Personal hide Escape/focus, failure and retry, successor and last-chat empty state, newer-message draft protection",
-        "Draft text and image restore on reload, Shift+Enter and synthetic IME guard, send rejection/retry once, reply stop/partial/retry without repost"
+        "Draft text/image restore, Shift+Enter and synthetic IME guard, send rejection/retry, reply stop/partial/retry without repost or rebinding older receipt"
       ]
     }
   ]
