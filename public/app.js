@@ -247,6 +247,7 @@ function render() {
     const searchValue = search?.value;
     const searchFocused = search && focused === search;
     const chatFocused = focused?.id === 'chat-draft';
+    const draftScroll = chatFocused ? focused.scrollTop : 0;
     const timeline = content.querySelector('.chat-timeline');
     const timelineTop = timeline?.getBoundingClientRect().top;
     const timelineScroll = timeline?.scrollTop ?? 0;
@@ -263,7 +264,7 @@ function render() {
       const draft = $('#chat-draft');
       draft?.focus({ preventScroll: true });
       draft?.setSelectionRange(focused.selectionStart, focused.selectionEnd, focused.selectionDirection);
-      if (draft) draft.scrollTop = focused.scrollTop;
+      if (draft) draft.scrollTop = draftScroll;
     }
     const history = content.querySelector('.chat-history-scroll');
     if (history) history.scrollTop = state.chats.historyScroll;
