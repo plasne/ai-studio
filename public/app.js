@@ -251,7 +251,12 @@ function render() {
     const chatFocused = focused?.id === 'chat-draft';
     const firstMessageFocused = focused?.closest('.chat-first-message');
     const timeline = content.querySelector('.chat-timeline');
-    const distanceFromBottom = timeline ? timeline.scrollHeight - timeline.scrollTop - timeline.clientHeight : 0;
+    const timelineTop = timeline?.getBoundingClientRect().top;
+    const timelineScroll = timeline?.scrollTop ?? 0;
+    const following = !timeline || timeline.scrollHeight - timelineScroll - timeline.clientHeight <= 2;
+    const firstVisiblePost = timeline && !following && Array.from(timeline.querySelectorAll('[data-post-id]'))
+      .find(post => post.getBoundingClientRect().bottom > timelineTop);
+    const postOffset = firstVisiblePost ? firstVisiblePost.getBoundingClientRect().top - timelineTop : 0;
     const openMembers = content.querySelector('.chat-members')?.open;
     const chatFocusId = focused?.closest('.chat-layout') ? focused.id : '';
     content.innerHTML = markup;
@@ -274,8 +279,15 @@ function render() {
     if (updatedTimeline) {
       const sameThread = updatedTimeline.dataset.thread === timeline?.dataset.thread;
       if (sameThread && openMembers && $('.chat-members')) $('.chat-members').open = true;
-      updatedTimeline.scrollTop = Math.max(0, updatedTimeline.scrollHeight - updatedTimeline.clientHeight -
-        (sameThread ? distanceFromBottom : 0));
+      if (!sameThread || following) {
+        updatedTimeline.scrollTop = updatedTimeline.scrollHeight;
+      } else {
+        const anchor = firstVisiblePost && updatedTimeline.querySelector(
+          `[data-post-id="${CSS.escape(firstVisiblePost.dataset.postId)}"]`);
+        updatedTimeline.scrollTop = anchor
+          ? anchor.getBoundingClientRect().top - updatedTimeline.getBoundingClientRect().top - postOffset
+          : timelineScroll;
+      }
       if (sameThread && chatFocusId && !chatFocused) document.getElementById(chatFocusId)?.focus({ preventScroll: true });
     }
     if (searchValue !== undefined && state.view === 'organization' && search.dataset.company === state.companyId &&
@@ -927,7 +939,7 @@ function renderChatThread(chat, list, thread) {
 
 function renderChatPost(post, identity) {
   const mine = post.kind === 'human' && post.author === identity;
-  return `<article class="chat-post">
+  return `<article class="chat-post" data-post-id="${escape(post.id)}">
     <div class="chat-post-meta"><strong>${escape(mine ? 'You' : post.authorName)}</strong>
     ${mine ? '<span>Sent</span>' : post.kind === 'agent' ? '<span>Agent</span>' : ''}${chatTime(post.createdAt)}</div>
     <p>${escape(post.body)}</p>
