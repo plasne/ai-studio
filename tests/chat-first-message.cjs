@@ -47,11 +47,11 @@ const call = async (path, body, token, method = body ? 'POST' : 'GET') => {
       page.on('pageerror', error => errors.push(error.message));
       await page.addInitScript(id => localStorage.setItem('ai-studio-company', id), company);
       await page.goto(origin + '/#inbox');
-      const start = page.getByRole('button', { name: 'New chat', exact: true });
+      const start = page.getByRole('button', { name: /^\+ New chat$/ });
       const picker = page.getByRole('searchbox', { name: 'Find people and agents' });
       const message = page.getByRole('textbox', { name: 'Message' });
       const submit = page.getByRole('button', { name: 'Send', exact: true });
-      const selected = page.locator('.chat-list-item[aria-pressed=true]');
+      const selected = page.locator('.chat-list-item[aria-current=true]');
       const fits = () => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth);
       await page.getByText('No chats yet', { exact: true }).waitFor();
       await start.click();
@@ -60,6 +60,9 @@ const call = async (path, body, token, method = body ? 'POST' : 'GET') => {
       await picker.fill('Jo');
       await picker.press('ArrowDown');
       await page.keyboard.press('Enter');
+      const initialHeight = await message.evaluate(node => node.clientHeight);
+      await message.fill(Array.from({ length: 12 }, (_, index) => `Line ${index + 1}`).join('\n'));
+      assert.ok(await message.evaluate((node, initial) => node.clientHeight > initial && node.scrollHeight > node.clientHeight, initialHeight));
       await message.fill('One first message');
       assert.ok(await fits());
       assert.equal((await call(path)).threads.length, 0);
@@ -111,6 +114,11 @@ const call = async (path, body, token, method = body ? 'POST' : 'GET') => {
       assert.ok(await message.evaluate(node => node === document.activeElement));
       await page.unroute(pattern);
 
+      if (width === 390) {
+        assert.ok(await start.isHidden());
+        await page.getByRole('button', { name: '‹ Chats' }).click();
+        assert.ok(await selected.evaluate(node => node === document.activeElement));
+      }
       await start.focus();
       await start.press('Enter');
       await page.getByRole('checkbox', { name: 'Jo · Person' }).check();
