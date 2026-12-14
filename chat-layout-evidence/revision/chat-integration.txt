@@ -1,0 +1,2 @@
+PASS: durable issue operations, chat rehydration, role-specific workers, and standing-agent consultation.
+PASS: group chat membership, agent tools, wake and mention routing, and durable history.
