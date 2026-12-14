@@ -207,7 +207,13 @@ internal sealed class ChatApi(NpgsqlDataSource database)
                 (SELECT created_at FROM chat_posts WHERE thread_id=$1 AND id=$3::uuid), '-infinity'::timestamptz))
             WHERE thread_id=$1 AND kind='human' AND participant=$2
             """, [thread, identity.Id, lastSeen], ct);
-        return new { ok = true };
+        var visibility = await OneAsync(conn, tx, """
+            SELECT EXISTS (
+                SELECT 1 FROM chat_posts p WHERE p.thread_id=m.thread_id AND p.author<>$2 AND p.created_at>m.hidden_at
+            ) AS visible FROM chat_members m
+            WHERE m.thread_id=$1 AND m.kind='human' AND m.participant=$2
+            """, [thread, identity.Id], ct);
+        return new { ok = true, visible = visibility?["visible"] is true };
     }
 
     private static async Task<object> SendAsync(NpgsqlConnection conn, NpgsqlTransaction tx, Guid thread, Identity identity,

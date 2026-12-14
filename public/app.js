@@ -958,7 +958,14 @@ function hideChat(id) {
   confirmAction(`Hide ${title} for me?`,
     `${people} will keep their history. This clears your draft. The chat returns when another participant posts.`,
     'Hide for me', async () => {
-      await chatRequest(`/${id}/hide`, { lastSeen: thread.posts.at(-1)?.id ?? null, operationId: crypto.randomUUID() });
+      const result = await chatRequest(`/${id}/hide`, { lastSeen: thread.posts.at(-1)?.id ?? null, operationId: crypto.randomUUID() });
+      if (result.visible) {
+        if (state.chats === chat && chat.selected === id) {
+          await refreshChats();
+          toast('New activity kept this chat visible. Your draft is still here.');
+        }
+        return;
+      }
       const threads = chat.list?.threads ?? [];
       const index = threads.findIndex(item => item.id === id);
       const next = threads[index + 1]?.id ?? (index > 0 ? threads[index - 1]?.id : '') ?? '';

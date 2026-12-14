@@ -155,6 +155,8 @@ internal static class ChatScenario
         await peer.CallAsync(followUp, new { body = "New activity" }, token: guestToken);
         Check((await peer.CallAsync(chats)).Records("threads").Any(item => item.Id() == created[0].Id()),
             "A post from another member restores the chat to the list.");
+        var racedHide = await peer.CallAsync(followUp + "/hide", new { lastSeen = sent.Id(), operationId = Guid.NewGuid() });
+        Check(racedHide.GetProperty("visible").GetBoolean(), "Hide reports when newer activity keeps the chat visible.");
         await peer.CallAsync("/relay/heartbeat", new { profiles = Array.Empty<object>(), advertisement.repositories }, token: runnerToken);
         await peer.CallAsync($"{chats}/{direct:D}", new { body = "Please answer after the profile returns." });
         Check((await ClaimAsync()).ValueKind == JsonValueKind.Null, "A missing runner profile leaves the request waiting.");
@@ -618,6 +620,8 @@ internal static class ChatScenario
             var verificationQueued = await WaitForChatAsync();
             await FinishAsync(verificationQueued, "NO_REPLY");
             var verificationRun = (await peer.CallAsync("/relay/claim", new { lane = "work" }, token: runnerToken)).GetProperty("run");
+            // The issue was updated after the Tester picked up the run.
+            await File.WriteAllTextAsync(Path.Combine(peer.TestProviderPath, "gh.verification-issue-edited"), "");
             await peer.CallAsync($"/run-tools/{verificationRun.Id():D}/pr_report_verification",
                 new { number = 7, headCommit, outcome = "pass", evidence = "Keyboard submission and formatting passed." },
                 token: verificationRun.Text("leaseToken"));

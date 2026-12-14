@@ -12,7 +12,7 @@ internal static class PullRequestVerification
     private const string Source = "pull-request-verification";
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
-    internal static async Task<object> ReportAsync(NpgsqlConnection conn, NpgsqlTransaction tx,
+    internal static async Task<object> ReportAsync(NpgsqlConnection conn, NpgsqlTransaction tx, IWorkTracker tracker,
         Dictionary<string, object?> run, Dictionary<string, object?> work, Guid worker, JsonElement body, CancellationToken ct)
     {
         var number = PullRequestChanges.Integer(body.Property("number"), "pull request number", 1, int.MaxValue);
@@ -23,10 +23,16 @@ internal static class PullRequestVerification
         var repository = await OneAsync(conn, tx, """
             SELECT tracker_repository FROM company_work_repositories WHERE company_id=$1 AND alias=$2
             """, [company, work.TextValue("repository")], ct);
-        Require(repository?.TextValue("trackerRepository") is not null && work.TextValue("tracker") == "github",
+        var repositoryName = repository?.TextValue("trackerRepository");
+        var issueUrl = work.TextValue("trackerUrl");
+        Require(repositoryName is not null && issueUrl is not null &&
+            issueUrl.StartsWith($"https://github.com/{repositoryName}/issues/", StringComparison.OrdinalIgnoreCase) &&
+            work.TextValue("tracker") == tracker.Name,
             409, "Use a linked GitHub verification issue.");
-        var url = $"https://github.com/{repository!.TextValue("trackerRepository")}/pull/{number}";
-        var description = work.TextValue("description") ?? "";
+        var url = $"https://github.com/{repositoryName}/pull/{number}";
+        var issue = await tracker.ReadIssueAsync(issueUrl!, ct);
+        Require(issue.Id == work.TextValue("trackerId"), 409, "The linked verification issue no longer matches this run.");
+        var description = issue.Body;
         var mentionsPull = description.Contains(url, StringComparison.OrdinalIgnoreCase) ||
             Regex.IsMatch(description, $@"\b(?:PR|pull request)\s+#{number}\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
         Require(mentionsPull &&

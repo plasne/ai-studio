@@ -1082,7 +1082,9 @@ internal sealed class Peer : IAsyncDisposable
                 printf '%s\n' '{"id":"example-42","url":"https://github.com/example/product/issues/42","title":"Test issue","body":"Issue background.","state":"OPEN","labels":[],"assignees":[]}'
                 ;;
             "issue view https://github.com/example/product/issues/43 "*)
-                printf '%s\n' '{"id":"example-43","url":"https://github.com/example/product/issues/43","title":"Redesign the chat","body":"Verify PR #7 at 0123456789abcdef0123456789abcdef01234567.","state":"OPEN","labels":[{"name":"design"}],"assignees":[]}'
+                revision=abcdef0123456789abcdef0123456789abcdef01
+                if test -f "$0.verification-issue-edited"; then revision=0123456789abcdef0123456789abcdef01234567; fi
+                printf '%s\n' '{"id":"example-43","url":"https://github.com/example/product/issues/43","title":"Redesign the chat","body":"Verify PR #7 at '"$revision"'.","state":"OPEN","labels":[{"name":"design"}],"assignees":[]}'
                 ;;
             "api repos/example/product/pulls?state=all&per_page=25&page=1&head=example%3Adesign-human "*)
                 printf '%s\n' '[{"number":7,"html_url":"https://github.com/example/product/pull/7","title":"Chat design","state":"open","head":{"ref":"design-human"},"draft":false}]'

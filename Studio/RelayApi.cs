@@ -6,7 +6,7 @@ using static AiStudio.Sql;
 
 namespace AiStudio;
 
-public sealed class RelayApi(NpgsqlDataSource database, ICompanyContextProvider contextProvider)
+internal sealed class RelayApi(NpgsqlDataSource database, ICompanyContextProvider contextProvider, IWorkTracker workTracker)
 {
     private readonly BusinessContext _businessContext = new(contextProvider, database);
     public async Task<Dictionary<string, object?>> RunnerAsync(string token, CancellationToken ct)
@@ -338,7 +338,7 @@ public sealed class RelayApi(NpgsqlDataSource database, ICompanyContextProvider 
         if (action == PullRequestPublication.Action)
             return await ConversationJobs.QueueWorkerPublicationAsync(conn, tx, run, work, agent!.Value, body, ct);
         if (action == PullRequestVerification.Action)
-            return await PullRequestVerification.ReportAsync(conn, tx, run, work, agent!.Value, body, ct);
+            return await PullRequestVerification.ReportAsync(conn, tx, workTracker, run, work, agent!.Value, body, ct);
         if (action == "request_approval")
             return await ActivityIntegrations.RequestApprovalAsync(conn, tx, company, agent!.Value, run.GuidValue("id"), body, ct);
         if (action == "record_memory")
