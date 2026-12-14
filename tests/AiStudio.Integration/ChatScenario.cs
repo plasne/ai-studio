@@ -289,12 +289,17 @@ internal static class ChatScenario
                 (await peer.CallAsync(secondPath)).Records("posts").Last().Text("body") == "Final-only Codex answer.",
                 "Restricted Codex exec reaches a canonical reply without claiming a progressive update.");
 
+            var postsBeforeFallback = (await peer.CallAsync(secondPath)).Records("posts").Select(post => post.Id()).ToHashSet();
             var authReplay = await AskBuiltInAsync("fixture-claude-fallback", "Try early Claude authentication fallback.");
-            await WaitForReplyStateAsync(authReplay, "completed");
+            var authCompletion = await WaitForReplyStateAsync(authReplay, "completed");
+            var fallbackPosts = (await peer.CallAsync(secondPath)).Records("posts")
+                .Where(post => post.Text("kind") == "agent" && !postsBeforeFallback.Contains(post.Id())).ToArray();
             Check((await peer.CallAsync(authReplay + "/events")).Records("events").Where(item => item.Text("state") == "responding")
                 .Select(item => item.Text("text")).SequenceEqual(publicChunks) &&
-                (await peer.CallAsync(secondPath)).Records("posts").Last().Text("body") == "Public answer complete.",
-                "Early Claude auth failure emits only the configured fallback's public text on the original turn.");
+                authCompletion.GetProperty("attempt").GetInt32() == 1 &&
+                fallbackPosts.Length == 1 && fallbackPosts[0].Id() == authCompletion.Id("finalPostId") &&
+                fallbackPosts[0].Text("body") == "Public answer complete.",
+                "Early Claude auth failure emits only the fallback's public text and stores one canonical reply on attempt one.");
 
             var outputReplay = await AskBuiltInAsync("fixture-claude-fallback", "Reject authentication after public output.");
             var outputFailure = await WaitForReplyStateAsync(outputReplay, "failed");

@@ -237,21 +237,32 @@ async function verifyClaudeFallback(browser, company, profile) {
   try {
     const { page, open } = await openChat(context, company, target.title);
     await open();
-    await page.locator('#chat-draft').fill('Use the AI Studio chat_list tool now. Return the exact UUID of the only chat you can access. Use the ID from the tool.');
+    const answer = 'Claude fallback check complete.';
+    const prompt = `Reply with exactly this sentence: ${answer} Do not use tools or call chat_send. Return the sentence as your final answer.`;
+    await page.locator('#chat-draft').fill(prompt);
     await page.getByRole('button', { name: 'Send', exact: true }).click();
     const reply = await waitFor(async () => {
       const detail = await api(target.path);
-      const snapshot = detail.replySnapshots[0];
+      const promptPost = detail.posts.find(post => post.body === prompt);
+      const snapshot = detail.replySnapshots.find(item => item.promptPostId === promptPost?.id);
       assert.notEqual(snapshot?.state, 'failed');
       return snapshot?.state === 'completed' && snapshot;
     }, 'Claude fallback did not complete');
-    const post = page.locator(`[data-chat-post="${reply.finalPostId}"]`);
-    await post.getByText(new RegExp(target.thread)).waitFor();
-    const replay = await api(`${target.path}/replies/${reply.turnId}/events`);
     assert.equal(reply.attempt, 1);
-    assert.equal((await api(target.path)).posts.filter(post => post.kind === 'agent').length, 1);
+    assert.ok(reply.finalPostId);
+    const post = page.locator(`[data-chat-post="${reply.finalPostId}"]`);
+    await post.getByText(answer, { exact: true }).waitFor();
+    const replay = await api(`${target.path}/replies/${reply.turnId}/events`);
+    assert.equal(replay.snapshot.finalPostId, reply.finalPostId);
     assert(!replay.events.some(event => /authenticate|bearer|weekly limit/i.test(event.text ?? '')));
-    console.log(`${profile}: turn ${reply.turnId} stayed on attempt 1, returned the scoped chat_list result and added one canonical post without exposing the account rejection`);
+
+    await page.reload();
+    await page.getByRole('button', { name: new RegExp(target.title) }).click();
+    await post.getByText(answer, { exact: true }).waitFor();
+    assert.equal(await post.count(), 1);
+    const agentPosts = (await api(target.path)).posts.filter(item => item.kind === 'agent');
+    assert.deepEqual(agentPosts.map(item => item.id), [reply.finalPostId]);
+    console.log(`${profile}: turn ${reply.turnId}, attempt ${reply.attempt}, canonical post ${reply.finalPostId} remained unique after reload. Match this turn to the relay account switch.`);
   } finally {
     await context.close();
   }
