@@ -6,7 +6,7 @@ namespace AiStudio.Relay;
 
 internal sealed record RelayConversation(Guid Id, Guid LeaseToken, string ProfileId, RelayAgent Agent,
     RelayConversationMessage[]? Messages, string? Context, string? Instructions = null, string? ThreadTitle = null, bool ReplyRequested = false,
-    JsonElement? ToolResult = null, string? OriginalRequest = null);
+    JsonElement? ToolResult = null, string? OriginalRequest = null, bool StreamReply = false);
 internal sealed record RelayConversationMessage(string FromType, string Body, string? FromName = null, bool IsPrompt = false);
 
 internal static class ConversationHarness
@@ -39,7 +39,7 @@ internal static class ConversationHarness
     internal static bool Supports(string? harness) => harness is "codex" or "claude" or "demo";
 
     public static async Task<HarnessOutcome> ExecuteAsync(ProviderProfile profile, RelayConversation conversation,
-        RunToolsConnection tools, CancellationToken cancellationToken)
+        RunToolsConnection tools, Action<string>? answer, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (profile.Harness == "demo")
@@ -55,6 +55,11 @@ internal static class ConversationHarness
             var subject = string.IsNullOrWhiteSpace(lastQuestion)
                 ? ""
                 : $" I received: {Excerpt(lastQuestion, 240)}";
+            if (answer is not null)
+            {
+                answer("Demo parent response.");
+                await Task.Delay(800, cancellationToken);
+            }
             return new HarnessOutcome("succeeded", "Demo parent response." + subject +
                 " I can discuss the request and suggest a task for an execution agent.");
         }
@@ -67,17 +72,26 @@ internal static class ConversationHarness
             var codex = profile.Harness == "codex";
             var provider = codex ? "Codex" : "Claude Code";
             var replyPath = codex ? Path.Combine(workspace.FullName, "reply.txt") : null;
-            var info = CreateStartInfo(profile, workspace.FullName, conversation.Instructions, conversation.ThreadTitle is not null, replyPath, tools);
+            var info = CreateStartInfo(profile, workspace.FullName, conversation.Instructions,
+                conversation.ThreadTitle is not null, replyPath, tools, answer is not null);
             var stdout = new StringBuilder();
             var exceeded = false;
+            var stream = answer is null ? null : new ConversationOutput(codex, answer);
             var outcome = await Harness.ExecuteProcessAsync(info, MakePrompt(conversation), (text, fromStdout) =>
             {
-                if (codex || !fromStdout || exceeded) return;
+                if (!fromStdout) return;
+                if (stream is not null)
+                {
+                    stream.Add(text);
+                    return;
+                }
+                if (codex || exceeded) return;
                 if (stdout.Length + text.Length > MaxOutput) exceeded = true;
                 else stdout.Append(text);
             }, cancellationToken);
             if (outcome.Status == "canceled") return outcome;
             if (outcome.Status != "succeeded") return outcome with { Error = $"{provider} could not complete the conversation turn. Check the configured profile and its login." };
+            stream?.Complete();
             if (replyPath is not null)
             {
                 var replyFile = new FileInfo(replyPath);
@@ -85,6 +99,7 @@ internal static class ConversationHarness
                 exceeded = replyFile.Length > MaxOutput;
                 if (!exceeded) return Reply(await File.ReadAllTextAsync(replyPath, cancellationToken), provider);
             }
+            if (stream is not null && !codex) return ReadClaudeResponse(stream.Result);
             return exceeded
                 ? new HarnessOutcome("failed", Error: $"{provider}'s conversation response exceeded the output limit.")
                 : ReadClaudeResponse(stdout.ToString());
@@ -97,7 +112,8 @@ internal static class ConversationHarness
         }
     }
 
-    private static ProcessStartInfo CreateStartInfo(ProviderProfile profile, string directory, string? instructions, bool group, string? replyPath, RunToolsConnection tools)
+    private static ProcessStartInfo CreateStartInfo(ProviderProfile profile, string directory, string? instructions,
+        bool group, string? replyPath, RunToolsConnection tools, bool stream)
     {
         var info = new ProcessStartInfo(profile.Command ?? (replyPath is null ? "claude" : "codex"))
         {
@@ -126,12 +142,14 @@ internal static class ConversationHarness
             "--disable", "image_generation", "--disable", "multi_agent", "--disable", "multi_agent_v2", "--disable", "goals",
             "-c", "web_search=\"disabled\"", "-c", "mcp_servers={}",
             "-c", $"developer_instructions={Harness.TomlString(systemPrompt)}",
+            .. stream ? new[] { "--json" } : [],
             "--output-last-message", replyPath,
             .. Harness.McpOptions(profile.Harness), .. CodexQueueToolApprovals, "-"
         ]
         :
         [
-            "--print", "--output-format", "json",
+            "--print", "--output-format", stream ? "stream-json" : "json",
+            .. stream ? new[] { "--verbose", "--include-partial-messages" } : [],
             "--restricted", "--permission-mode", "dontAsk", "--tools", "",
             .. Harness.McpOptions(profile.Harness),
             "--disable-slash-commands", "--no-session-persistence",

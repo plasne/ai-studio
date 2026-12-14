@@ -159,6 +159,34 @@ public static class RelayWorker
         using var lease = new CancellationTokenSource(TimeSpan.FromSeconds(35));
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(shutdownToken, lease.Token);
         using var renewing = new CancellationTokenSource();
+        using var publishing = CancellationTokenSource.CreateLinkedTokenSource(cancellation.Token);
+        string? latestAnswer = null;
+        string? publishedAnswer = null;
+        string? attemptedAnswer = null;
+        var revision = 0;
+
+        async Task PublishAsync(CancellationToken stop)
+        {
+            var text = Volatile.Read(ref latestAnswer);
+            if (text is null || text == publishedAnswer && text == attemptedAnswer || stop.IsCancellationRequested) return;
+            if (text != attemptedAnswer)
+            {
+                attemptedAnswer = text;
+                revision++;
+            }
+            using var request = CancellationTokenSource.CreateLinkedTokenSource(stop);
+            request.CancelAfter(TimeSpan.FromSeconds(3));
+            try
+            {
+                await connection.PostAsync(route + "/reply", new { conversation.LeaseToken, revision, text }, request.Token);
+                publishedAnswer = text;
+            }
+            catch (OperationCanceledException) when (request.IsCancellationRequested) { }
+            catch (Exception error) when (!stop.IsCancellationRequested)
+            {
+                ReportLeaseError(error, lease);
+            }
+        }
 
         async Task RenewAsync()
         {
@@ -173,6 +201,9 @@ public static class RelayWorker
         }
 
         var renewalLoop = RepeatAsync(TimeSpan.FromSeconds(9), RenewAsync, renewing.Token);
+        var publishingLoop = conversation.StreamReply
+            ? RepeatAsync(TimeSpan.FromMilliseconds(300), () => PublishAsync(publishing.Token), publishing.Token)
+            : Task.CompletedTask;
         try
         {
             HarnessOutcome outcome;
@@ -184,7 +215,8 @@ public static class RelayWorker
                     throw new InvalidOperationException("This conversation profile is no longer configured on the relay.");
                 var tools = new RunToolsConnection($"{connection.Origin}/api/run-tools/conversation/{conversation.Id:D}",
                     conversation.LeaseToken.ToString("D"));
-                outcome = await ConversationHarness.ExecuteAsync(profile, conversation, tools, cancellation.Token);
+                outcome = await ConversationHarness.ExecuteAsync(profile, conversation, tools,
+                    conversation.StreamReply ? text => Volatile.Write(ref latestAnswer, text) : null, cancellation.Token);
             }
             catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
             {
@@ -197,6 +229,9 @@ public static class RelayWorker
                 outcome = new HarnessOutcome("failed", Error: error.Message[..length]);
             }
 
+            await publishing.CancelAsync();
+            await publishingLoop;
+            if (outcome.Status != "succeeded") await PublishAsync(lease.Token);
             var finish = new { conversation.LeaseToken, outcome.Status, outcome.Result, outcome.Error };
             for (var attempt = 0; attempt < 3 && !lease.IsCancellationRequested; attempt++)
             {
@@ -215,6 +250,8 @@ public static class RelayWorker
         }
         finally
         {
+            await publishing.CancelAsync();
+            await publishingLoop;
             await renewing.CancelAsync();
             await renewalLoop;
         }

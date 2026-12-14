@@ -25,10 +25,38 @@ internal sealed partial class ChatApi(NpgsqlDataSource database)
         var identity = await IdentifyAsync(conn, token, isOperator, ct);
         if (parts is ["api", "chats", "session"] && method == "GET")
             return new { identity.Id, identity.Name, companyId = identity.Company };
-        Require(parts.Length is 3 or 4, 404, "Chat route not found.");
+        Require(parts.Length is 3 or 4 || (parts.Length is 5 or 7) && parts[4] == "replies", 404, "Chat route not found.");
         var company = Id(parts[2], "Company");
         Require(identity.Company is null || identity.Company == company, 404, "Company not found.");
         await Organization.RequireCompanyAsync(conn, company, ct);
+        if (parts.Length >= 5)
+        {
+            var thread = Id(parts[3], "Chat");
+            await RequireMemberAsync(conn, null, company, thread, identity, false, ct);
+            if (parts.Length == 5)
+            {
+                Require(method == "GET", 405, "Use GET.");
+                var prompt = request.Query["promptPostId"].ToString();
+                return await ChatReplies.ListAsync(conn, thread, identity.Id, prompt.Length == 0 ? null : Id(prompt, "Prompt"), ct);
+            }
+            var turn = Id(parts[5], "Reply");
+            var action = parts[6];
+            if (action == "events")
+            {
+                Require(method == "GET", 405, "Use GET.");
+                return await ChatReplies.ReplayAsync(conn, thread, turn, identity.Id, request.Query["after"].ToString(), ct);
+            }
+            Require(action is "cancel" or "retry", 404, "Reply route not found.");
+            Require(method == "POST", 405, "Use POST.");
+            return (await cluster.WriteAsync(async () =>
+            {
+                await using var tx = await conn.BeginTransactionAsync(ct);
+                await RequireMemberAsync(conn, tx, company, thread, identity, false, ct);
+                var result = await ChatReplies.ControlAsync(conn, tx, thread, turn, identity.Id, action, body, ct);
+                await tx.CommitAsync(ct);
+                return result;
+            }))!;
+        }
         var firstMessage = parts.Length == 4 && parts[3] == "first-message";
         if (firstMessage && method == "GET")
         {
@@ -133,7 +161,9 @@ internal sealed partial class ChatApi(NpgsqlDataSource database)
                 WHERE m.thread_id=$1 ORDER BY m.kind DESC,name
                 """, [thread], ct),
             replies = await ManyAsync(conn, null, """
-                SELECT DISTINCT ON (t.agent_id) a.name,t.status,t.error FROM conversation_turns t JOIN agents a ON a.id=t.agent_id
+                SELECT DISTINCT ON (t.agent_id) a.name,t.status,
+                  CASE WHEN t.status='failed' THEN 'The reply could not be completed.' END AS error
+                FROM conversation_turns t JOIN agents a ON a.id=t.agent_id
                 WHERE t.chat_thread_id=$1 ORDER BY t.agent_id,t.created_at DESC,t.id DESC
                 """, [thread], ct)
         };
