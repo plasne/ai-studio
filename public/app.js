@@ -2635,6 +2635,14 @@ document.addEventListener('click', async (event) => {
 });
 
 document.addEventListener('keydown', (event) => {
+  if (event.key === 'Enter' && event.target.id === 'chat-draft') {
+    // IME confirmation can arrive after compositionend with isComposing already false.
+    if (event.defaultPrevented || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey ||
+        event.isComposing || event.keyCode === 229) return;
+    event.preventDefault();
+    if (!event.repeat) event.target.form.requestSubmit();
+    return;
+  }
   if (event.key !== 'Escape') return;
   const menu = event.target.closest('.org-add-menu[open]');
   if (!menu) return;
