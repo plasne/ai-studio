@@ -57,7 +57,7 @@ async function checkShortViewport(page, repo, worker) {
     assert.equal(zoom, 2);
   }
   await page.waitForFunction(() => innerWidth === 640 && innerHeight === 406);
-  const newChat = page.getByRole('button', { name: '+ New chat', exact: true });
+  const newChat = page.getByRole('button', { name: 'New chat', exact: true });
   const message = page.getByRole('textbox', { name: 'Message' });
   const selected = page.locator('.chat-list-item[aria-current=true]');
   const lines = Array.from({ length: 11 }, (_, index) => 'Line ' + (index + 1)).join('\n');
