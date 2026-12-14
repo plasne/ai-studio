@@ -1,5 +1,6 @@
 const $ = (selector) => document.querySelector(selector);
 const content = $('#content');
+const issueResetStatus = $('#issue-reset-status');
 const dialog = $('#dialog');
 const dialogBody = $('#dialog-body');
 const views = { work: 'Work', activity: 'Activity', approvals: 'Approvals', organization: 'Organization', agents: 'Agents', inbox: 'Chats', chat: 'Chats', runners: 'Runners' };
@@ -238,6 +239,7 @@ function render() {
     const action = content.contains(focused) && focused?.matches('button[data-action]')
       ? { action: focused.dataset.action, value: focused.dataset.value }
       : null;
+    const issueFilter = state.view === 'work' && focused?.matches('#issue-filters select') ? focused.name : null;
     if (state.authRequired && content.contains(focused) && focused?.matches('input')) return;
     const search = content.querySelector('#context-search [name=q]');
     const searchValue = search?.value;
@@ -246,6 +248,7 @@ function render() {
     const timeline = content.querySelector('.chat-timeline');
     const distanceFromBottom = timeline ? timeline.scrollHeight - timeline.scrollTop - timeline.clientHeight : 0;
     content.innerHTML = markup;
+    if (issueResetStatus.textContent && !content.querySelector('#issue-filters')) issueResetStatus.textContent = '';
     if (chatFocused) {
       const draft = $('#chat-draft');
       draft?.focus({ preventScroll: true });
@@ -270,6 +273,7 @@ function render() {
       [...content.querySelectorAll('button[data-action]')].find((candidate) =>
         candidate.dataset.action === action.action && candidate.dataset.value === action.value)?.focus({ preventScroll: true });
     }
+    if (issueFilter) content.querySelector(`#issue-filters select[name="${issueFilter}"]`)?.focus({ preventScroll: true });
   }
   if (state.view === 'organization') renderOrganizationTree();
 }
@@ -291,6 +295,8 @@ function renderWork({ work, issueRepositories = [] }) {
 
   const listing = state.trackerIssues;
   const filters = listing?.filters ?? defaultIssueFilters;
+  const filtersActive = filters.repository !== defaultIssueFilters.repository ||
+    filters.status !== defaultIssueFilters.status || filters.labels.length > 0;
   const catalog = listing?.catalog;
   const availableLabels = new Set([
     ...(catalog?.repositories ?? []).filter(source => !filters.repository || source.repository === filters.repository)
@@ -305,6 +311,7 @@ function renderWork({ work, issueRepositories = [] }) {
       options: [['', 'All repositories'], ...connected.map(item => [item.alias, item.trackerRepository])] })}
     ${field('status', 'Status', 'select', { value: filters.status, options: [['open', 'Open'], ['closed', 'Closed'], ['all', 'All statuses']] })}
     ${field('label', 'Label', 'select', { value: '', options: [['', labelPlaceholder], ...labelOptions.map(label => [label, label])] })}
+    ${filtersActive ? button('Clear filters', 'clear-issue-filters') : ''}
   </div>${filters.labels.length ? `<div class="actions issue-selected-labels" aria-label="Selected labels">
     ${filters.labels.map(label => `<button class="badge issue-label" data-action="remove-issue-label" data-value="${escape(label)}"
       aria-label="Remove label ${escape(label)}" type="button">${escape(label)} ×</button>`).join('')}
@@ -312,7 +319,9 @@ function renderWork({ work, issueRepositories = [] }) {
   let body;
   if (!listing || listing.pending) body = '<p class="loading" role="status">Loading issues…</p>';
   else if (listing.error) body = empty('Could not load issues', listing.error);
-  else if (!listing.page?.issues.length) body = empty(listing.errors.size ? 'No issues to show' : 'No matching issues', '');
+  else if (!listing.page?.issues.length) {
+    body = empty(listing.errors.size ? 'No issues to show' : filtersActive ? 'No matching issues' : 'No open issues', '');
+  }
   else {
     const tracked = new Map(work.filter(item => item.trackerId).map(item => [item.trackerId, item]));
     const repositoryNames = new Map(connected.map(repo => [repo.alias, repo.trackerRepository]));
@@ -339,7 +348,7 @@ function renderWork({ work, issueRepositories = [] }) {
   return heading + panel('Repository issues', controls + errors + body + pagination, button('Refresh issues', 'refresh-repository-issues'));
 }
 
-function loadRepositoryIssues(filters, force = false) {
+function loadRepositoryIssues(filters, { force = false, announceCount = false } = {}) {
   const connected = state.snapshot?.issueRepositories ?? [];
   if (!connected.length) {
     state.trackerIssues = null;
@@ -357,7 +366,7 @@ function loadRepositoryIssues(filters, force = false) {
     catalog,
   };
   state.trackerIssues = listing;
-  return Promise.all([loadIssuePage(0), reloadCatalog ? loadRepositoryLabels(catalog) : undefined]);
+  return Promise.all([loadIssuePage(0, announceCount), reloadCatalog ? loadRepositoryLabels(catalog) : undefined]);
 }
 
 async function loadRepositoryLabels(catalog) {
@@ -372,13 +381,14 @@ async function loadRepositoryLabels(catalog) {
   }
 }
 
-async function loadIssuePage(index) {
+async function loadIssuePage(index, announceCount = false) {
   const listing = state.trackerIssues;
   if (!listing || listing.pending || index < 0 || index > listing.cursors.length) return;
   const cursor = index === listing.cursors.length ? listing.page?.next : listing.cursors[index];
   if (index > 0 && !cursor) return;
   listing.pending = true;
   listing.error = '';
+  if (issueResetStatus.textContent) issueResetStatus.textContent = '';
   render();
   try {
     const page = await api(companyUrl('/issue-browser'), 'POST', { ...listing.filters, cursor }, false, AbortSignal.timeout(30_000));
@@ -391,7 +401,13 @@ async function loadIssuePage(index) {
     listing.page = null;
   } finally {
     listing.pending = false;
-    if (state.trackerIssues === listing && state.view === 'work') render();
+    if (state.trackerIssues === listing && state.view === 'work') {
+      render();
+      const count = listing.page?.issues.length;
+      if (announceCount && (count > 0 || (count === 0 && !listing.errors.size))) {
+        issueResetStatus.textContent = count === 1 ? '1 issue shown' : `${count} issues shown`;
+      }
+    }
   }
 }
 
@@ -2560,7 +2576,12 @@ const actions = {
   },
   'conversation-profile': conversationProfileForm,
   'prepare-repository-issue': prepareRepositoryIssue,
-  'refresh-repository-issues': () => loadRepositoryIssues(undefined, true),
+  'refresh-repository-issues': () => loadRepositoryIssues(undefined, { force: true }),
+  'clear-issue-filters': () => {
+    const request = loadRepositoryIssues(defaultIssueFilters, { announceCount: true });
+    $('#issue-filters select[name=repository]')?.focus();
+    return request;
+  },
   'issue-page': (direction) => loadIssuePage(state.trackerIssues.index + Number(direction)),
   'add-issue-label': (label) => {
     const filters = state.trackerIssues.filters;
